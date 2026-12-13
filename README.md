@@ -35,6 +35,8 @@ GPL-ядра upstream):
    `https://{host}/get-mp3/{sign}/{ts}{path}`. Соль и OAuth-креды — публичные
    константы официального Android-приложения (те же в открытых библиотеках).
 
+- Установщики (Inno Setup): артефакты `yam-radio-setup-i686` и `yam-radio-setup-x64` — установка в `%LOCALAPPDATA%\Programs\YamRadio`, ярлык в меню «Пуск», удаляется обычным способом.
+
 ## Использование
 
 ```bat

@@ -51,3 +51,57 @@ jobs:
         with:
           name: yam-radio-win-i686
           path: target/i686-pc-windows-msvc/release/yam-radio.exe
+
+  installer-i686:
+    name: Installer i686 (Inno Setup)
+    needs: windows-i686
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
+        with:
+          name: yam-radio-win-i686
+          path: installer-input
+      - name: Inno Setup
+        shell: pwsh
+        run: choco install innosetup -y --no-progress
+      - name: Сборка установщика
+        shell: pwsh
+        run: |
+          Copy-Item installer-input\yam-radio.exe installer\yam-radio.exe -Force
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DOutputName=yam-radio-setup-i686 installer\yam-radio.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: SHA-256
+        shell: pwsh
+        run: (Get-FileHash installer/Output/yam-radio-setup-i686.exe -Algorithm SHA256).Hash.ToLower()
+      - uses: actions/upload-artifact@v7
+        with:
+          name: yam-radio-setup-i686
+          path: installer/Output/yam-radio-setup-i686.exe
+
+  installer-x64:
+    name: Installer x64 (Inno Setup)
+    needs: windows-x64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
+        with:
+          name: yam-radio-win-x64
+          path: installer-input
+      - name: Inno Setup
+        shell: pwsh
+        run: choco install innosetup -y --no-progress
+      - name: Сборка установщика
+        shell: pwsh
+        run: |
+          Copy-Item installer-input\yam-radio.exe installer\yam-radio.exe -Force
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DOutputName=yam-radio-setup-x64 installer\yam-radio.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: SHA-256
+        shell: pwsh
+        run: (Get-FileHash installer/Output/yam-radio-setup-x64.exe -Algorithm SHA256).Hash.ToLower()
+      - uses: actions/upload-artifact@v7
+        with:
+          name: yam-radio-setup-x64
+          path: installer/Output/yam-radio-setup-x64.exe
