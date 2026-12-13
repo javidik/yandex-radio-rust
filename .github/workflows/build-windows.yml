@@ -29,7 +29,6 @@ jobs:
         with:
           name: yam-radio-win-x64
           path: target/x86_64-pc-windows-msvc/release/yam-radio.exe
-          archive: false
 
   windows-i686:
     name: Windows i686 (32-bit)
@@ -52,4 +51,3 @@ jobs:
         with:
           name: yam-radio-win-i686
           path: target/i686-pc-windows-msvc/release/yam-radio.exe
-          archive: false
