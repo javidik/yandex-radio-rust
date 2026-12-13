@@ -12,7 +12,7 @@ jobs:
     name: Windows x86_64
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
@@ -25,7 +25,7 @@ jobs:
       - name: SHA-256
         shell: pwsh
         run: (Get-FileHash target/x86_64-pc-windows-msvc/release/yam-radio.exe -Algorithm SHA256).Hash.ToLower()
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: yam-radio-win-x64
           path: target/x86_64-pc-windows-msvc/release/yam-radio.exe
@@ -35,7 +35,7 @@ jobs:
     name: Windows i686 (32-bit)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
@@ -48,7 +48,7 @@ jobs:
       - name: SHA-256
         shell: pwsh
         run: (Get-FileHash target/i686-pc-windows-msvc/release/yam-radio.exe -Algorithm SHA256).Hash.ToLower()
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: yam-radio-win-i686
           path: target/i686-pc-windows-msvc/release/yam-radio.exe
