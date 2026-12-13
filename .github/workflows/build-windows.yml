@@ -1,0 +1,55 @@
+# Сборка Windows exe (x86_64 и i686/32-bit) на GitHub Actions.
+# Релизный exe референса SpolzerMod/yamusic-rs собирается так же: windows-latest + dtolnay/rust-toolchain.
+name: Build Windows
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  windows-x64:
+    name: Windows x86_64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-x64
+      - run: cargo test --release --target x86_64-pc-windows-msvc
+      - run: cargo build --release --target x86_64-pc-windows-msvc
+      - name: SHA-256
+        shell: pwsh
+        run: (Get-FileHash target/x86_64-pc-windows-msvc/release/yam-radio.exe -Algorithm SHA256).Hash.ToLower()
+      - uses: actions/upload-artifact@v4
+        with:
+          name: yam-radio-win-x64
+          path: target/x86_64-pc-windows-msvc/release/yam-radio.exe
+          archive: false
+
+  windows-i686:
+    name: Windows i686 (32-bit)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: i686-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-i686
+      - run: cargo test --release --target i686-pc-windows-msvc
+      - run: cargo build --release --target i686-pc-windows-msvc
+      - name: SHA-256
+        shell: pwsh
+        run: (Get-FileHash target/i686-pc-windows-msvc/release/yam-radio.exe -Algorithm SHA256).Hash.ToLower()
+      - uses: actions/upload-artifact@v4
+        with:
+          name: yam-radio-win-i686
+          path: target/i686-pc-windows-msvc/release/yam-radio.exe
+          archive: false

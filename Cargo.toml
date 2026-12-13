@@ -1,0 +1,17 @@
+[package]
+name = "yam-radio"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Yandex Radio (rotor wave) on Rust for Windows: login-only device-flow auth, rotor sessions, rodio playback"
+
+[dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls", "rustls-tls-native-roots", "gzip"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+md-5 = "0.10"
+sha2 = "0.10"
+rodio = "0.20"
+
+[profile.release]
+strip = true
