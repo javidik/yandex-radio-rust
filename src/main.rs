@@ -1578,10 +1578,14 @@ mod tests {
         ts_packet(pmt_pid, true, &pl)
     }
 
-    fn pes_packet(audio_pid: u16, pusi: bool, payload: &[u8]) -> Vec<u8> {
+    fn pes_packet(audio_pid: u16, pusi: bool, payload: &[u8], total_data_len: usize) -> Vec<u8> {
         let mut pl = Vec::new();
         if pusi {
-            pl.extend_from_slice(&[0, 0, 1, 0xC0, 0, 0, 0x80, 0x00, 0x00]);
+            // PES_packet_length = 3 служебных байта после поля длины + все данные PES.
+            let pes_len = (3 + total_data_len) as u16;
+            pl.extend_from_slice(&[
+                0, 0, 1, 0xC0, (pes_len >> 8) as u8, (pes_len & 0xFF) as u8, 0x80, 0x00, 0x00,
+            ]);
         }
         pl.extend_from_slice(payload);
         ts_packet(audio_pid, pusi, &pl)
@@ -1593,8 +1597,8 @@ mod tests {
         let mut stream = Vec::new();
         stream.extend(pat_packet(0x1000));
         stream.extend(pmt_packet(0x1000, 0x101));
-        stream.extend(pes_packet(0x101, true, b"HELLO-"));
-        stream.extend(pes_packet(0x101, false, b"AAC-FRAME"));
+        stream.extend(pes_packet(0x101, true, b"HELLO-", 15));
+        stream.extend(pes_packet(0x101, false, b"AAC-FRAME", 0));
         let out = d.feed(&stream);
         assert_eq!(out, b"HELLO-AAC-FRAME".to_vec());
     }
@@ -1605,7 +1609,7 @@ mod tests {
         let mut stream = Vec::new();
         stream.extend(pat_packet(0x1000));
         stream.extend(pmt_packet(0x1000, 0x101));
-        stream.extend(pes_packet(0x101, true, b"ABCDEF"));
+        stream.extend(pes_packet(0x101, true, b"ABCDEF", 6));
         let half = stream.len() / 2;
         let mut out = d.feed(&stream[..half]);
         out.extend(d.feed(&stream[half..]));
