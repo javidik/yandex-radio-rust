@@ -341,11 +341,13 @@ struct TsDemuxer {
     buf: Vec<u8>,
     pmt_pid: Option<u16>,
     audio_pid: Option<u16>,
+    /// Сколько байт данных осталось в текущем PES-пакете (usize::MAX — без ограничения).
+    pes_left: usize,
 }
 
 impl Default for TsDemuxer {
     fn default() -> Self {
-        Self { buf: Vec::new(), pmt_pid: None, audio_pid: None }
+        Self { buf: Vec::new(), pmt_pid: None, audio_pid: None, pes_left: usize::MAX }
     }
 }
 
@@ -456,13 +458,28 @@ impl TsDemuxer {
 
         if Some(pid) == self.audio_pid {
             if pusi && payload.len() >= 9 && payload[0] == 0 && payload[1] == 0 && payload[2] == 1 {
-                // Начало PES-пакета: заголовок 9 байт + header_data_length.
-                let start = 9 + payload[8] as usize;
+                // Начало PES-пакета: заголовок 9 байт + header_data_length, далее данные;
+                // PES_packet_length ограничивает данные (хвост TS-пакета — паддинг нулями).
+                let pes_len = u16::from_be_bytes([payload[4], payload[5]]) as usize;
+                let hdr_data_len = payload[8] as usize;
+                let start = 9 + hdr_data_len;
+                self.pes_left = if pes_len == 0 {
+                    usize::MAX
+                } else {
+                    pes_len.saturating_sub(3 + hdr_data_len)
+                };
                 if start < payload.len() {
-                    out.extend_from_slice(&payload[start..]);
+                    let take = self.pes_left.min(payload.len() - start);
+                    out.extend_from_slice(&payload[start..start + take]);
+                    self.pes_left -= take;
                 }
-            } else {
+            } else if pusi {
+                self.pes_left = usize::MAX;
                 out.extend_from_slice(payload);
+            } else {
+                let take = self.pes_left.min(payload.len());
+                out.extend_from_slice(&payload[..take]);
+                self.pes_left -= take;
             }
         }
     }
