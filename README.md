@@ -1,64 +1,47 @@
-# yam-radio — Яндекс Радио на Rust для Windows
+# YamRadio — Яндекс Радио на Rust с графикой (Windows)
 
-Консольный плеер «Моей волны» и радиостанций Яндекс Музыки на чистом Rust
-(без Electron и без внешнего mpv — звук через rodio/symphonia).
+GUI-приложение «Яндекс Радио» на Rust (egui/eframe, OpenGL): живые FM-станции
+нового сервиса радио.yandex.ru. Это **не** Яндекс Музыка и не «Моя волна»:
+сервис работает **без авторизации и без подписки**, публичный API
+`radio.api.music.yandex.ru/radio/v1/*` отдаёт список станций, ссылки на
+HLS-потоки и метаданные текущего трека без токенов.
 
 Сборка — **GitHub Actions** (`.github/workflows/build-windows.yml`, `windows-latest`):
-артефакты `yam-radio-win-x64` (x86_64) и `yam-radio-win-i686` (32-bit) в каждом запуске.
+`yam-radio-win-i686` (PE32, 32-битная Windows), `yam-radio-win-x64`,
+установщики Inno Setup `yam-radio-setup-i686` / `yam-radio-setup-x64`.
 
-## Референс и механизм радио
+## Возможности
 
-Найденная сборка — [SpolzerMod/yamusic-rs](https://github.com/SpolzerMod/yamusic-rs)
-(v1.2.1, `yamusic-rs.exe` в релизах): неофициальный клиент Яндекс Музыки на Rust/Slint под
-Windows/macOS/Linux. Работает **только по входу в аккаунт** (гостевого режима нет).
-Этот проект повторяет тот же механизм получения радио (свой код, без копирования
-GPL-ядра upstream):
-
-1. **Вход по коду устройства** — `POST https://oauth.yandex.ru/device/code`
-   (`scope=music:content music:read music:write`, постоянный `device_id`), код на
-   `https://ya.ru/device`; опрос `POST /token` (`grant_type=device_code`), дальше
-   `refresh_token`. Токен лежит в `%APPDATA%\yam-radio\token.json`.
-2. **Заголовки десктопного клиента** — `X-Yandex-Music-Client: YandexMusicDesktopAppWindows/…`,
-   `X-Yandex-Music-Device: manufacturer=; model=; uuid=…; os=win32; …`,
-   `X-Yandex-Music-Without-Invocation-Info: 1`, `Authorization: OAuth …`.
-3. **Rotor-сессия волны** — `POST /rotor/session/new`
-   `{seeds, includeTracksInResponse:true, includeWaveModel:true, interactive:true}`
-   → `radioSessionId`, `batchId`, пачка треков. Для «Моей волны» (`user:onyourwave`)
-   добавляются настройки из `GET /rotor/wave/last`. Следующие пачки —
-   `POST /rotor/session/{id}/tracks` c `queue` из уже сыгранных треков.
-4. **Фидбек** — `POST /rotor/session/{id}/feedback/`:
-   `radioStarted` / `trackStarted` / `trackFinished` / `skip`
-   (`trackId` в формате `id:albumId`, ISO-8601 `timestamp`, `from` вида
-   `desktop-radio-genre-rock-default`). По фидбеку волна подстраивается.
-5. **Прямая MP3-ссылка** — `GET /tracks/{id:albumId}/download-info` → XML
-   (`host`, `path`, `ts`, `s`) → подпись `md5(соль + path[1:] + s)` →
-   `https://{host}/get-mp3/{sign}/{ts}{path}`. Соль и OAuth-креды — публичные
-   константы официального Android-приложения (те же в открытых библиотеках).
-
-- Установщики (Inno Setup): артефакты `yam-radio-setup-i686` и `yam-radio-setup-x64` — установка в `%LOCALAPPDATA%\Programs\YamRadio`, ярлык в меню «Пуск», удаляется обычным способом.
+- Список станций (~50 брендов) с поиском и **аватарками-логотипами** (200px в списке, 400px у выбранной станции), выбор региона вещания из списка городов.
+- Воспроизведение живого потока: API → HLS master-плейлист → лучший AAC-вариант → сегменты MPEG-TS → собственный TS-демультиплексор в ADTS → symphonia (AAC) → rodio. Внешние плееры не нужны.
+- «Сейчас играет»: трек и артист (опрос `recently-played` каждые 15 с), **обложка 400px**, время в эфире, индикатор LIVE.
+- Громкость — слайдер; Play/Пауза/Стоп; автопереподключение при обрыве потока.
+- **Системный трей**: закрытие окна прячет приложение в трей, музыка продолжает играть в фоне. В трее — меню (Играть/Пауза, Стоп, Показать окно, Выход), тултип и пункт меню показывают текущую станцию и трек. Даблклик по иконке возвращает окно.
+- Шрифт Noto Sans (кириллица) вшит в бинарник.
 
 ## Использование
 
 ```bat
-yam-radio.exe                      :: «Моя волна», первый запуск — вход по коду
-yam-radio.exe --station genre:jazz :: другая станция
-yam-radio.exe --list-stations      :: список станций
-yam-radio.exe --check              :: проверка без звука: вход → сессия → стрим
-yam-radio.exe --url-only           :: печатать MP3-ссылки вместо звука
-yam-radio.exe --token <oauth>      :: готовый токен вместо входа по коду
+yam-radio.exe                        :: GUI-плеер
+yam-radio.exe --check                :: консольная проверка API/потока без звука
 ```
 
-Управление: `Enter` — следующий трек, `l` — «нравится», `d` — «не нравится», `q` — выход.
+Установщик ставит программу в `%LOCALAPPDATA%\Programs\YamRadio` (без прав
+админа), добавляет ярлык в меню «Пуск» (опционально — на рабочий стол).
 
-## Ограничения
+## Как устроено получение радио
 
-- Полные треки — только с подпиской Яндекс Музыки/Плюс; без неё API отдаёт 30-секундные превью.
-- 32-битная версия (`yam-radio-win-i686`) — для 32-битной Windows; на 64-битной работает любая.
-- Неофициальный API, проект не аффилирован с Яндексом; API может измениться в любой момент.
+1. `GET /v1/stations?userRegion=<region>` — бренды станций; `GET /v1/stations/<slug>?userRegion=` — потоки по регионам (`streams[]`).
+2. `GET /v1/stations/<station>/streams/<stream>/url` → `{"url": "https://…/playlist.m3u8"}`.
+3. HLS: мастер-плейлист → вариант AAC-LC с максимальным битрейтом → медиа-плейлист, сегменты `.ts` по ~6 с, живой край по `EXT-X-MEDIA-SEQUENCE`.
+4. `GET /v1/stations/<station>/streams/<stream>/recently-played` — текущий и прошлые треки с обложками.
 
 ## Сборка локально (необязательно)
 
 ```bash
 cargo test --release
 cargo build --release --target i686-pc-windows-msvc
+cargo build --release --target x86_64-pc-windows-msvc
 ```
+
+Неофициальный клиент, не аффилирован с Яндексом. API может измениться в любой момент.
