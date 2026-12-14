@@ -1108,10 +1108,27 @@ fn parse_region_streams(v: &Value, source_region: &str) -> Vec<CatalogEntry> {
 }
 
 fn fetch_region_entries(client: &Client, region_slug: &str) -> Vec<CatalogEntry> {
-    match api_get(client, &format!("/v1/regions/{}/streams", pct_encode(region_slug))) {
-        Ok(v) => parse_region_streams(&v, region_slug),
-        Err(_) => Vec::new(),
+    // Регионы отдают потоки постранично (russia — 271 стрим шестью страницами):
+    // идём по hasNext/continueFrom до конца, иначе теряются локальные станции.
+    let mut out = Vec::new();
+    let mut continue_from: Option<String> = None;
+    for _page in 0..20 {
+        let mut path = format!("/v1/regions/{}/streams", pct_encode(region_slug));
+        if let Some(tok) = &continue_from {
+            path.push_str(&format!("?continueFrom={}", pct_encode(tok)));
+        }
+        let Ok(v) = api_get(client, &path) else {
+            break;
+        };
+        out.extend(parse_region_streams(&v, region_slug));
+        let has_next = v.get("hasNext").and_then(|x| x.as_bool()).unwrap_or(false);
+        let next = v.get("continueFrom").and_then(|x| x.as_str()).map(|x| x.to_string());
+        match (has_next, next) {
+            (true, Some(tok)) if !tok.is_empty() => continue_from = Some(tok),
+            _ => break,
+        }
     }
+    out
 }
 
 fn dedup_catalog(entries: Vec<CatalogEntry>) -> Vec<CatalogEntry> {
@@ -2108,7 +2125,7 @@ impl App {
             .inner_margin(egui::Margin::same(16.0))
             .show(ui, |ui| {
                 ui.label(bold_text("Приложение", 17.0));
-                ui.label("YamRadio 0.3.0 — Яндекс Радио (radio.yandex.ru) на Rust/egui.");
+                ui.label("YamRadio 0.3.1 — Яндекс Радио (radio.yandex.ru) на Rust/egui.");
                 ui.label("Работает без входа в аккаунт и без подписки.");
                 ui.label("Сворачивание в трей: даблклик по иконке возвращает окно, выход — пункт «Выход» в меню трея.");
                 ui.label("Репозиторий: https://github.com/javidik/yandex-radio-rust");
