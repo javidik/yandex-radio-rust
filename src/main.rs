@@ -1883,11 +1883,8 @@ impl App {
                         self.stop_player();
                         self.status = "Остановлено".to_string();
                     }
-                    let vol_resp = ui.add(
-                        egui::Slider::new(&mut self.settings.volume, 0.0..=1.0)
-                            .text(format!("Громкость {}%", (self.settings.volume * 100.0).round() as u32))
-                            ,
-                    );
+                    let vol_pct = (self.settings.volume * 100.0).round() as u32;
+                    let vol_resp = ui.add(egui::Slider::new(&mut self.settings.volume, 0.0..=1.0).text(format!("Громкость {vol_pct}%")));
                     if vol_resp.changed() {
                         save_settings(&self.settings);
                     }
@@ -2023,11 +2020,8 @@ impl App {
                         }
                     });
                     ui.add_space(8.0);
-                    let vol_resp = ui.add(
-                        egui::Slider::new(&mut self.settings.volume, 0.0..=1.0)
-                            .text(format!("Громкость {}%", (self.settings.volume * 100.0).round() as u32))
-                            ,
-                    );
+                    let vol_pct = (self.settings.volume * 100.0).round() as u32;
+                    let vol_resp = ui.add(egui::Slider::new(&mut self.settings.volume, 0.0..=1.0).text(format!("Громкость {vol_pct}%")));
                     if vol_resp.changed() {
                         save_settings(&self.settings);
                     }
@@ -2072,11 +2066,8 @@ impl App {
                 });
                 ui.label("Применяется со следующего запуска станции.");
                 ui.add_space(6.0);
-                let vol_resp = ui.add(
-                    egui::Slider::new(&mut self.settings.volume, 0.0..=1.0)
-                        .text(format!("Громкость {}%", (self.settings.volume * 100.0).round() as u32))
-                        ,
-                );
+                let vol_pct = (self.settings.volume * 100.0).round() as u32;
+                let vol_resp = ui.add(egui::Slider::new(&mut self.settings.volume, 0.0..=1.0).text(format!("Громкость {vol_pct}%")));
                 if vol_resp.changed() {
                     save_settings(&self.settings);
                 }
