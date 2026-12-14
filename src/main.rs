@@ -865,6 +865,8 @@ struct Settings {
     last_station: String,
     last_stream: String,
     favorites: Vec<String>,
+    #[serde(default)]
+    recent: Vec<String>,
 }
 
 impl Default for Settings {
@@ -876,6 +878,7 @@ impl Default for Settings {
             last_station: String::new(),
             last_stream: String::new(),
             favorites: Vec::new(),
+            recent: Vec::new(),
         }
     }
 }
@@ -1307,10 +1310,10 @@ impl App {
         cc.egui_ctx.set_fonts(fonts);
 
         let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = egui::Color32::from_rgb(17, 21, 26);
-        visuals.window_fill = egui::Color32::from_rgb(23, 28, 35);
-        visuals.selection.bg_fill = egui::Color32::from_rgb(122, 74, 14);
-        visuals.selection.stroke.color = egui::Color32::from_rgb(250, 140, 30);
+        visuals.panel_fill = egui::Color32::from_rgb(10, 10, 12);
+        visuals.window_fill = egui::Color32::from_rgb(26, 26, 26);
+        visuals.selection.bg_fill = egui::Color32::from_rgb(38, 38, 43);
+        visuals.selection.stroke.color = egui::Color32::from_rgb(255, 233, 0);
         cc.egui_ctx.set_visuals(visuals);
 
         let client = http_client().expect("http client");
@@ -1735,6 +1738,12 @@ impl App {
                 }
                 self.settings.last_station = parts.station.clone();
                 self.settings.last_stream = parts.stream.clone();
+                {
+                    let s = parts.stream.clone();
+                    self.settings.recent.retain(|x| x != &s);
+                    self.settings.recent.insert(0, s);
+                    self.settings.recent.truncate(12);
+                }
                 save_settings(&self.settings);
                 self.listen_base = Duration::ZERO;
                 self.listen_started = Some(Instant::now());
@@ -1847,136 +1856,332 @@ impl App {
         parts.join(" • ")
     }
 
-    fn hero_ui(&mut self, ui: &mut egui::Ui) {
-        let Some(entry) = self.selected_entry() else {
-            ui.label("Выберите станцию в списке слева.");
+    fn play_neighbor(&mut self, dir: i32) {
+        let filtered = self.filtered_indices();
+        if filtered.is_empty() {
             return;
+        }
+        let cur = self
+            .player
+            .as_ref()
+            .map(|p| p.stream.clone())
+            .or_else(|| self.selected.clone());
+        let pos = cur
+            .as_ref()
+            .and_then(|s| filtered.iter().position(|&i| &self.catalog[i].slug == s))
+            .unwrap_or(0);
+        let len = filtered.len() as i32;
+        let next = if cur.is_some() {
+            ((pos as i32 + dir).rem_euclid(len)) as usize
+        } else {
+            0
         };
+        let slug = self.catalog[filtered[next]].slug.clone();
+        self.select_entry(&slug, true);
+    }
+
+    fn station_card(&mut self, ui: &mut egui::Ui, entry: &CatalogEntry, card_w: f32) {
         let slug = entry.slug.clone();
-        let is_fav = self.favorites.contains(&slug);
-        let theme = parse_hex_color(&entry.theme_color).unwrap_or(egui::Color32::from_rgb(250, 140, 30));
-        egui::Frame::none()
-            .fill(darken(theme, 1, 6))
-            .inner_margin(egui::Margin::same(16.0))
+        let key = format!("logo:{slug}");
+        if !self.textures.contains_key(&key) {
+            self.spawn_logo(key.clone(), entry.logo.clone());
+        }
+        let is_sel = self.selected.as_deref() == Some(slug.as_str());
+        let is_playing = is_sel && self.playing_selected();
+        let theme = parse_hex_color(&entry.theme_color).unwrap_or(egui::Color32::from_rgb(38, 38, 43));
+        let tile_w = (card_w - 16.0).max(40.0);
+        let mut tile_rect = egui::Rect::NOTHING;
+        let mut fav_clicked = false;
+        let resp = egui::Frame::none()
+            .fill(if is_sel {
+                egui::Color32::from_rgb(26, 26, 31)
+            } else {
+                egui::Color32::TRANSPARENT
+            })
+            .stroke(if is_sel {
+                egui::Stroke::new(1.5, egui::Color32::from_rgb(255, 233, 0))
+            } else {
+                egui::Stroke::NONE
+            })
+            .corner_radius(egui::CornerRadius::same(14.0))
+            .inner_margin(egui::Margin::same(8.0))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    self.tex_image(ui, &format!("logobig:{slug}"), 150.0);
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(bold_text(&entry.name, 26.0));
-                            let fav_col = if is_fav {
-                                egui::Color32::from_rgb(250, 140, 30)
-                            } else {
-                                egui::Color32::from_rgb(130, 138, 148)
-                            };
-                            if ui.button(egui::RichText::new("♥").color(fav_col).size(20.0)).clicked() {
-                                self.toggle_favorite(&slug);
-                            }
-                            if ui.button("На весь экран").clicked() {
-                                self.expanded = true;
-                            }
+                ui.set_width(card_w - 16.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    let tile = egui::Frame::none()
+                        .fill(theme)
+                        .corner_radius(egui::CornerRadius::same(12.0))
+                        .inner_margin(egui::Margin::same(0.0))
+                        .show(ui, |ui| {
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(tile_w, tile_w),
+                                egui::Layout::centered_and_justified(egui::Direction::TopDown),
+                                |ui| {
+                                    self.tex_image(ui, &key, tile_w * 0.62);
+                                },
+                            );
                         });
-                        ui.label(egui::RichText::new(self.subtitle_of(&entry)).color(egui::Color32::from_rgb(160, 168, 178)));
-                        let genre_names: Vec<String> =
-                            entry.genres.iter().take(4).map(|g| self.genre_name(g)).collect();
-                        if !genre_names.is_empty() {
-                            ui.label(egui::RichText::new(genre_names.join(" • ")).small().color(egui::Color32::from_rgb(130, 138, 148)));
-                        }
-                        if self.playing_selected() {
-                            ui.horizontal(|ui| {
-                                match self.state {
-                                    PlayState::Playing => {
-                                        ui.label(egui::RichText::new("● LIVE").color(egui::Color32::RED).strong());
-                                    }
-                                    PlayState::Paused => {
-                                        ui.label(egui::RichText::new("❚❚ ПАУЗА").color(egui::Color32::from_rgb(255, 190, 80)).strong());
-                                    }
-                                    _ => {}
-                                }
-                                ui.label(format!("в эфире {}", fmt_clock(self.listen_elapsed())));
-                            });
-                        }
-                        match &self.now {
-                            Some(m) if self.playing_selected() => {
-                                ui.label(bold_text(&m.title, 20.0));
-                                ui.label(m.artist.as_str());
-                            }
-                            _ => {
-                                ui.label("Нажмите «Играть» — здесь появится текущий трек.");
-                            }
+                    tile_rect = tile.response.rect;
+                    ui.horizontal(|ui| {
+                        ui.allocate_ui(egui::vec2((card_w - 52.0).max(30.0), 20.0), |ui| {
+                            ui.add(egui::Label::new(bold_text(&entry.name, 14.0)).truncate());
+                        });
+                        let is_fav = self.favorites.contains(&slug);
+                        let col = if is_fav {
+                            egui::Color32::from_rgb(255, 233, 0)
+                        } else {
+                            egui::Color32::from_rgb(120, 124, 132)
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(egui::RichText::new("♥").color(col).size(16.0))
+                                    .fill(egui::Color32::TRANSPARENT)
+                                    .stroke(egui::Stroke::NONE),
+                            )
+                            .clicked()
+                        {
+                            fav_clicked = true;
                         }
                     });
-                });
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    let play_label = match self.state {
-                        PlayState::Playing if self.playing_selected() => "❚❚ Пауза",
-                        PlayState::Loading => "Подключение…",
-                        _ => "▶ Играть",
-                    };
-                    let btn = egui::Button::new(egui::RichText::new(play_label).strong())
-                        .min_size(egui::vec2(130.0, 38.0));
-                    if ui.add(btn).clicked() && self.state != PlayState::Loading {
-                        self.toggle_pause();
+                    let mut sub = entry.compact_name.clone();
+                    if !entry.frequency.is_empty() {
+                        sub.push_str(&format!(" • {} FM", entry.frequency));
                     }
-                    if ui.button("■ Стоп").clicked() {
-                        self.stop_player();
-                        self.status = "Остановлено".to_string();
-                    }
-                    let vol_pct = (self.settings.volume * 100.0).round() as u32;
-                    let vol_resp = ui.add(egui::Slider::new(&mut self.settings.volume, 0.0..=1.0).text(format!("Громкость {vol_pct}%")));
-                    if vol_resp.changed() {
-                        save_settings(&self.settings);
-                    }
-                    if let Some(p) = &self.player {
-                        p.sink.set_volume(self.settings.volume);
-                    }
-                });
-                if let Some(e) = &self.error {
-                    ui.label(egui::RichText::new(e.as_str()).color(egui::Color32::LIGHT_RED));
-                } else if self.state == PlayState::Loading
-                    || self.state == PlayState::Playing
-                    || self.state == PlayState::Paused
-                {
-                    ui.label(self.status.as_str());
-                }
-            });
-
-        // Потоки этого бренда по регионам (из каталога).
-        let brand: Vec<CatalogEntry> = self
-            .catalog
-            .iter()
-            .filter(|e| e.station_slug == entry.station_slug)
-            .cloned()
-            .collect();
-        if brand.len() > 1 {
-            ui.add_space(8.0);
-            ui.label(bold_text("Регионы этой станции:", 15.0));
-            ui.horizontal_wrapped(|ui| {
-                let mut clicked: Option<String> = None;
-                for b in &brand {
-                    let sel = Some(&b.slug) == self.selected.as_ref();
-                    if ui.selectable_label(sel, b.compact_name.as_str()).clicked() {
-                        clicked = Some(b.slug.clone());
-                    }
-                }
-                if let Some(s) = clicked {
-                    self.select_entry(&s, true);
-                }
-            });
-        }
-        if !self.detail_desc.is_empty() && self.detail_station == entry.station_slug {
-            ui.add_space(8.0);
-            ui.label(bold_text("О станции", 15.0));
-            egui::ScrollArea::vertical()
-                .max_height(140.0)
-                .show(ui, |ui| {
-                    ui.label(
-                        egui::RichText::new(self.detail_desc.as_str())
-                            .color(egui::Color32::from_rgb(175, 182, 192)),
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(sub).small().color(egui::Color32::from_rgb(150, 154, 162)),
+                        )
+                        .truncate(),
                     );
                 });
+            });
+        if is_playing {
+            let painter = ui.painter_at(tile_rect);
+            painter.circle_filled(
+                egui::pos2(tile_rect.min.x + 14.0, tile_rect.min.y + 14.0),
+                5.0,
+                egui::Color32::from_rgb(255, 60, 60),
+            );
         }
+        if resp.response.hovered() && !is_playing {
+            let painter = ui.painter_at(tile_rect);
+            let center = egui::pos2(tile_rect.max.x - 26.0, tile_rect.max.y - 26.0);
+            painter.circle_filled(center, 20.0, egui::Color32::WHITE);
+            let pts = vec![
+                center + egui::vec2(-6.0, -7.0),
+                center + egui::vec2(-6.0, 7.0),
+                center + egui::vec2(8.0, 0.0),
+            ];
+            painter.add(egui::Shape::convex_polygon(pts, egui::Color32::BLACK, egui::Stroke::NONE));
+        }
+        if fav_clicked {
+            self.toggle_favorite(&slug);
+        } else if resp.response.clicked() {
+            self.select_entry(&slug, true);
+        }
+    }
+
+    fn grid_ui(&mut self, ui: &mut egui::Ui, filtered: &[usize]) {
+        if filtered.is_empty() {
+            ui.vertical_centered(|ui| {
+                ui.add_space(60.0);
+                ui.label(bold_text("Ничего не нашлось", 22.0));
+                if self.tab == Tab::Favorites {
+                    ui.label("Пока пусто — нажмите ♥ у станции в каталоге.");
+                } else {
+                    ui.label("Попробуйте изменить поиск, регион или жанр.");
+                }
+            });
+            return;
+        }
+        let avail = ui.available_width();
+        let cols = ((avail + 12.0) / 172.0).floor().clamp(2.0, 7.0) as usize;
+        let gap = 12.0;
+        let card_w = (avail - (cols - 1) as f32 * gap) / cols as f32;
+        let row_h = card_w + 92.0;
+        let rows = filtered.len().div_ceil(cols);
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show_rows(ui, row_h, rows, |ui, range| {
+                for r in range {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for c in 0..cols {
+                            let vi = r * cols + c;
+                            if vi >= filtered.len() {
+                                break;
+                            }
+                            let entry = self.catalog[filtered[vi]].clone();
+                            self.station_card(ui, &entry, card_w);
+                        }
+                    });
+                    ui.add_space(18.0);
+                }
+            });
+    }
+
+    fn bottom_bar_ui(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            match self.selected_entry() {
+                Some(entry) => {
+                    let slug = entry.slug.clone();
+                    let (key, url) = if self.playing_selected() {
+                        match &self.now {
+                            Some(m) => (format!("meta:{}", m.track_id), m.cover_url.clone()),
+                            None => (format!("logo:{slug}"), entry.logo.clone()),
+                        }
+                    } else {
+                        (format!("logo:{slug}"), entry.logo.clone())
+                    };
+                    if !self.textures.contains_key(&key) {
+                        self.spawn_logo(key.clone(), url);
+                    }
+                    let theme =
+                        parse_hex_color(&entry.theme_color).unwrap_or(egui::Color32::from_rgb(38, 38, 43));
+                    let resp = egui::Frame::none()
+                        .fill(theme)
+                        .corner_radius(egui::CornerRadius::same(10.0))
+                        .inner_margin(egui::Margin::same(0.0))
+                        .show(ui, |ui| {
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(56.0, 56.0),
+                                egui::Layout::centered_and_justified(egui::Direction::TopDown),
+                                |ui| {
+                                    self.tex_image(ui, &key, 40.0);
+                                },
+                            );
+                        });
+                    if resp.response.clicked() {
+                        self.expanded = true;
+                    }
+                    ui.vertical(|ui| {
+                        ui.set_width(210.0);
+                        ui.add(egui::Label::new(bold_text(&entry.name, 15.0)).truncate());
+                        let sub = if self.playing_selected() {
+                            self.now
+                                .as_ref()
+                                .map(|m| format!("{} – {}", m.artist, m.title))
+                                .unwrap_or_else(|| self.subtitle_of(&entry))
+                        } else {
+                            self.subtitle_of(&entry)
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(sub)
+                                    .small()
+                                    .color(egui::Color32::from_rgb(155, 159, 168)),
+                            )
+                            .truncate(),
+                        );
+                    });
+                    let is_fav = self.favorites.contains(&slug);
+                    let col = if is_fav {
+                        egui::Color32::from_rgb(255, 233, 0)
+                    } else {
+                        egui::Color32::from_rgb(150, 154, 162)
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(egui::RichText::new("♥").color(col).size(20.0))
+                                .fill(egui::Color32::TRANSPARENT)
+                                .stroke(egui::Stroke::NONE),
+                        )
+                        .clicked()
+                    {
+                        self.toggle_favorite(&slug);
+                    }
+                }
+                None => {
+                    ui.label(
+                        egui::RichText::new("Выберите станцию в каталоге")
+                            .color(egui::Color32::from_rgb(150, 154, 162)),
+                    );
+                }
+            }
+
+            let rem = ui.available_width();
+            let space = ((rem - 210.0 - 330.0) / 2.0).max(10.0);
+            ui.add_space(space);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(egui::RichText::new("‹‹").size(20.0))
+                            .fill(egui::Color32::TRANSPARENT)
+                            .stroke(egui::Stroke::NONE)
+                            .min_size(egui::vec2(40.0, 40.0)),
+                    )
+                    .clicked()
+                {
+                    self.play_neighbor(-1);
+                }
+                let playing = self.state == PlayState::Playing && self.playing_selected();
+                let resp = round_icon_button(
+                    ui,
+                    if self.state == PlayState::Loading {
+                        "…"
+                    } else if playing {
+                        "❚❚"
+                    } else {
+                        "▶"
+                    },
+                    54.0,
+                    egui::Color32::from_rgb(255, 233, 0),
+                    egui::Color32::BLACK,
+                );
+                if resp.clicked() && self.state != PlayState::Loading {
+                    self.toggle_pause();
+                }
+                if ui
+                    .add(
+                        egui::Button::new(egui::RichText::new("››").size(20.0))
+                            .fill(egui::Color32::TRANSPARENT)
+                            .stroke(egui::Stroke::NONE)
+                            .min_size(egui::vec2(40.0, 40.0)),
+                    )
+                    .clicked()
+                {
+                    self.play_neighbor(1);
+                }
+            });
+            ui.add_space(space);
+
+            if self.playing_selected() && self.state == PlayState::Playing {
+                egui::Frame::none()
+                    .fill(egui::Color32::from_rgb(220, 40, 40))
+                    .corner_radius(egui::CornerRadius::same(6.0))
+                    .inner_margin(egui::Margin::symmetric(8.0, 3.0))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new("LIVE")
+                                .color(egui::Color32::WHITE)
+                                .strong()
+                                .size(11.0),
+                        );
+                    });
+                ui.label(
+                    egui::RichText::new(fmt_clock(self.listen_elapsed()))
+                        .color(egui::Color32::from_rgb(155, 159, 168)),
+                );
+            }
+            let vol_pct = (self.settings.volume * 100.0).round() as u32;
+            ui.allocate_ui(egui::vec2(140.0, 24.0), |ui| {
+                let resp = ui.add(
+                    egui::Slider::new(&mut self.settings.volume, 0.0..=1.0)
+                        .text(format!("{vol_pct}%")),
+                );
+                if resp.changed() {
+                    save_settings(&self.settings);
+                }
+            });
+            if let Some(p) = &self.player {
+                p.sink.set_volume(self.settings.volume);
+            }
+            if self.selected.is_some() && ui.button("Во весь экран").clicked() {
+                self.expanded = true;
+            }
+        });
     }
 
     fn render_expanded(&mut self, ctx: &egui::Context) {
@@ -1986,30 +2191,51 @@ impl App {
         };
         let slug = entry.slug.clone();
         let theme = parse_hex_color(&entry.theme_color).unwrap_or(egui::Color32::from_rgb(250, 140, 30));
-        let bg = darken(theme, 1, 5);
+        let bg = darken(theme, 1, 4);
         let bg_top = darken(theme, 1, 3);
         egui::TopBottomPanel::top("exp-top")
             .frame(egui::Frame::none().fill(bg_top).inner_margin(egui::Margin::same(10.0)))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    if ui.button("← К списку станций").clicked() {
+                    if ui.button("‹ Назад").clicked() {
                         self.expanded = false;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(bold_text(&entry.name, 18.0));
                     });
                 });
+                gradient_strip(ui);
             });
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(bg))
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
-                    ui.add_space(28.0);
-                    self.tex_image(ui, &format!("logobig:{slug}"), 220.0);
-                    ui.add_space(14.0);
+                    ui.add_space(22.0);
+                    let big_key = format!("logobig:{slug}");
+                    if !self.textures.contains_key(&big_key) {
+                        let big = entry.logo.replace("200x200", "400x400");
+                        self.spawn_logo(big_key.clone(), big);
+                    }
+                    egui::Frame::none()
+                        .fill(theme)
+                        .corner_radius(egui::CornerRadius::same(20.0))
+                        .inner_margin(egui::Margin::same(0.0))
+                        .show(ui, |ui| {
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(260.0, 260.0),
+                                egui::Layout::centered_and_justified(egui::Direction::TopDown),
+                                |ui| {
+                                    self.tex_image(ui, &big_key, 190.0);
+                                },
+                            );
+                        });
+                    ui.add_space(16.0);
                     ui.label(bold_text(&entry.name, 34.0));
-                    ui.label(egui::RichText::new(self.subtitle_of(&entry)).color(egui::Color32::from_rgb(190, 198, 208)));
-                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(self.subtitle_of(&entry))
+                            .color(egui::Color32::from_rgb(195, 200, 210)),
+                    );
+                    ui.add_space(6.0);
                     if self.playing_selected() {
                         ui.horizontal(|ui| {
                             match self.state {
@@ -2017,7 +2243,11 @@ impl App {
                                     ui.label(egui::RichText::new("● LIVE").color(egui::Color32::RED).strong());
                                 }
                                 PlayState::Paused => {
-                                    ui.label(egui::RichText::new("❚❚ ПАУЗА").color(egui::Color32::from_rgb(255, 190, 80)).strong());
+                                    ui.label(
+                                        egui::RichText::new("❚❚ ПАУЗА")
+                                            .color(egui::Color32::from_rgb(255, 210, 90))
+                                            .strong(),
+                                    );
                                 }
                                 _ => {}
                             }
@@ -2030,46 +2260,163 @@ impl App {
                             ui.label(egui::RichText::new(m.artist.as_str()).size(18.0));
                         }
                         _ => {
-                            ui.label("Нажмите «Играть»");
+                            ui.label("Нажмите «Слушать»");
                         }
                     }
-                    ui.add_space(16.0);
+                    ui.add_space(18.0);
                     ui.horizontal(|ui| {
-                        let play_label = match self.state {
-                            PlayState::Playing if self.playing_selected() => "❚❚ Пауза",
-                            PlayState::Loading => "Подключение…",
-                            _ => "▶ Играть",
-                        };
-                        let btn = egui::Button::new(egui::RichText::new(play_label).font(egui::FontId::new(18.0, egui::FontFamily::Name("noto-bold".into()))))
-                            .min_size(egui::vec2(160.0, 48.0));
-                        if ui.add(btn).clicked() && self.state != PlayState::Loading {
-                            self.toggle_pause();
-                        }
-                        if ui.add(egui::Button::new("■ Стоп").min_size(egui::vec2(100.0, 48.0))).clicked() {
-                            self.stop_player();
-                            self.status = "Остановлено".to_string();
-                        }
-                        let is_fav = self.favorites.contains(&slug);
-                        let fav_col = if is_fav {
-                            egui::Color32::from_rgb(250, 140, 30)
-                        } else {
-                            egui::Color32::from_rgb(160, 168, 178)
-                        };
-                        if ui.add(egui::Button::new(egui::RichText::new("♥").color(fav_col).size(24.0)).min_size(egui::vec2(56.0, 48.0))).clicked() {
-                            self.toggle_favorite(&slug);
+                        ui.spacing_mut().item_spacing.x = 26.0;
+                        // Избранное (серая круглая кнопка с подписью, как в официальном приложении).
+                        ui.vertical(|ui| {
+                            ui.set_width(84.0);
+                            ui.vertical_centered(|ui| {
+                                let is_fav = self.favorites.contains(&slug);
+                                let col = if is_fav {
+                                    egui::Color32::from_rgb(255, 233, 0)
+                                } else {
+                                    egui::Color32::WHITE
+                                };
+                                let r = round_icon_button(
+                                    ui,
+                                    "♥",
+                                    54.0,
+                                    egui::Color32::from_rgb(58, 58, 62),
+                                    col,
+                                );
+                                ui.label(
+                                    egui::RichText::new("Избранное")
+                                        .small()
+                                        .color(egui::Color32::from_rgb(200, 204, 212)),
+                                );
+                                if r.clicked() {
+                                    self.toggle_favorite(&slug);
+                                }
+                            });
+                        });
+                        ui.vertical(|ui| {
+                            ui.set_width(84.0);
+                            ui.vertical_centered(|ui| {
+                                let r = round_icon_button(
+                                    ui,
+                                    "‹‹",
+                                    54.0,
+                                    egui::Color32::from_rgb(58, 58, 62),
+                                    egui::Color32::WHITE,
+                                );
+                                ui.label(
+                                    egui::RichText::new("Предыдущая")
+                                        .small()
+                                        .color(egui::Color32::from_rgb(200, 204, 212)),
+                                );
+                                if r.clicked() {
+                                    self.play_neighbor(-1);
+                                }
+                            });
+                        });
+                        // Главная жёлтая кнопка.
+                        ui.vertical(|ui| {
+                            ui.set_width(110.0);
+                            ui.vertical_centered(|ui| {
+                                let label = if self.state == PlayState::Loading {
+                                    "…"
+                                } else if self.state == PlayState::Playing && self.playing_selected() {
+                                    "❚❚"
+                                } else {
+                                    "▶"
+                                };
+                                let r = round_icon_button(
+                                    ui,
+                                    label,
+                                    76.0,
+                                    egui::Color32::from_rgb(255, 233, 0),
+                                    egui::Color32::BLACK,
+                                );
+                                ui.label(
+                                    egui::RichText::new(
+                                        if self.state == PlayState::Playing && self.playing_selected() {
+                                            "Пауза"
+                                        } else {
+                                            "Слушать"
+                                        },
+                                    )
+                                    .small()
+                                    .color(egui::Color32::from_rgb(200, 204, 212)),
+                                );
+                                if r.clicked() && self.state != PlayState::Loading {
+                                    self.toggle_pause();
+                                }
+                            });
+                        });
+                        ui.vertical(|ui| {
+                            ui.set_width(84.0);
+                            ui.vertical_centered(|ui| {
+                                let r = round_icon_button(
+                                    ui,
+                                    "››",
+                                    54.0,
+                                    egui::Color32::from_rgb(58, 58, 62),
+                                    egui::Color32::WHITE,
+                                );
+                                ui.label(
+                                    egui::RichText::new("Следующая")
+                                        .small()
+                                        .color(egui::Color32::from_rgb(200, 204, 212)),
+                                );
+                                if r.clicked() {
+                                    self.play_neighbor(1);
+                                }
+                            });
+                        });
+                    });
+                    ui.add_space(10.0);
+                    let vol_pct = (self.settings.volume * 100.0).round() as u32;
+                    ui.allocate_ui(egui::vec2(300.0, 24.0), |ui| {
+                        let resp = ui.add(
+                            egui::Slider::new(&mut self.settings.volume, 0.0..=1.0)
+                                .text(format!("Громкость {vol_pct}%")),
+                        );
+                        if resp.changed() {
+                            save_settings(&self.settings);
                         }
                     });
-                    ui.add_space(8.0);
-                    let vol_pct = (self.settings.volume * 100.0).round() as u32;
-                    let vol_resp = ui.add(egui::Slider::new(&mut self.settings.volume, 0.0..=1.0).text(format!("Громкость {vol_pct}%")));
-                    if vol_resp.changed() {
-                        save_settings(&self.settings);
-                    }
                     if let Some(p) = &self.player {
                         p.sink.set_volume(self.settings.volume);
                     }
-                    ui.add_space(10.0);
-                    ui.small("Esc — назад к списку • закрытие окна прячет приложение в трей, музыка играет в фоне");
+                    // Регионы этой станции + описание.
+                    let brand: Vec<CatalogEntry> = self
+                        .catalog
+                        .iter()
+                        .filter(|e| e.station_slug == entry.station_slug)
+                        .cloned()
+                        .collect();
+                    if brand.len() > 1 {
+                        ui.add_space(10.0);
+                        ui.horizontal_wrapped(|ui| {
+                            let mut clicked: Option<String> = None;
+                            for b in &brand {
+                                let sel = Some(&b.slug) == self.selected.as_ref();
+                                if ui.selectable_label(sel, b.compact_name.as_str()).clicked() {
+                                    clicked = Some(b.slug.clone());
+                                }
+                            }
+                            if let Some(s) = clicked {
+                                self.select_entry(&s, true);
+                            }
+                        });
+                    }
+                    if !self.detail_desc.is_empty() && self.detail_station == entry.station_slug {
+                        ui.add_space(8.0);
+                        ui.allocate_ui(egui::vec2(640.0, 100.0), |ui| {
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(self.detail_desc.as_str())
+                                        .color(egui::Color32::from_rgb(185, 190, 200)),
+                                );
+                            });
+                        });
+                    }
+                    ui.add_space(8.0);
+                    ui.small("Esc — назад к каталогу • закрытие окна прячет приложение в трей, музыка играет в фоне");
                     if let Some(e) = &self.error {
                         ui.label(egui::RichText::new(e.as_str()).color(egui::Color32::LIGHT_RED));
                     }
@@ -2084,9 +2431,11 @@ impl App {
         ui.label(bold_text("Настройки", 24.0));
         ui.add_space(10.0);
         egui::Frame::none()
-            .fill(egui::Color32::from_rgb(23, 28, 35))
+            .fill(egui::Color32::from_rgb(26, 26, 26))
+            .corner_radius(egui::CornerRadius::same(12.0))
             .inner_margin(egui::Margin::same(16.0))
             .show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.label(bold_text("Воспроизведение", 17.0));
                 ui.label("Качество потока:");
                 ui.horizontal(|ui| {
@@ -2107,7 +2456,11 @@ impl App {
                 ui.label("Применяется со следующего запуска станции.");
                 ui.add_space(6.0);
                 let vol_pct = (self.settings.volume * 100.0).round() as u32;
-                let vol_resp = ui.add(egui::Slider::new(&mut self.settings.volume, 0.0..=1.0).text(format!("Громкость {vol_pct}%")));
+                let vol_resp = ui.add(
+                    egui::Slider::new(&mut self.settings.volume, 0.0..=1.0)
+                        .text(format!("Громкость {vol_pct}%"))
+                        ,
+                );
                 if vol_resp.changed() {
                     save_settings(&self.settings);
                 }
@@ -2120,9 +2473,11 @@ impl App {
             });
         ui.add_space(10.0);
         egui::Frame::none()
-            .fill(egui::Color32::from_rgb(23, 28, 35))
+            .fill(egui::Color32::from_rgb(26, 26, 26))
+            .corner_radius(egui::CornerRadius::same(12.0))
             .inner_margin(egui::Margin::same(16.0))
             .show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.label(bold_text("Каталог станций", 17.0));
                 if self.catalog_loading {
                     let frac = if self.catalog_regions_total > 0 {
@@ -2144,11 +2499,13 @@ impl App {
             });
         ui.add_space(10.0);
         egui::Frame::none()
-            .fill(egui::Color32::from_rgb(23, 28, 35))
+            .fill(egui::Color32::from_rgb(26, 26, 26))
+            .corner_radius(egui::CornerRadius::same(12.0))
             .inner_margin(egui::Margin::same(16.0))
             .show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.label(bold_text("Приложение", 17.0));
-                ui.label("YamRadio 0.3.2 — Яндекс Радио (radio.yandex.ru) на Rust/egui.");
+                ui.label("YamRadio 0.4.0 — Яндекс Радио (radio.yandex.ru) на Rust/egui.");
                 ui.label("Работает без входа в аккаунт и без подписки.");
                 ui.label("Сворачивание в трей: даблклик по иконке возвращает окно, выход — пункт «Выход» в меню трея.");
                 ui.label("Репозиторий: https://github.com/javidik/yandex-radio-rust");
@@ -2169,6 +2526,71 @@ impl App {
                 }
             });
     }
+}
+
+
+fn round_icon_button(ui: &mut egui::Ui, label: &str, size: f32, bg: egui::Color32, fg: egui::Color32) -> egui::Response {
+    let resp = egui::Frame::none()
+        .fill(bg)
+        .corner_radius(egui::CornerRadius::same(100.0))
+        .inner_margin(egui::Margin::symmetric(size * 0.34, size * 0.24))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(label).color(fg).size(size * 0.42).strong());
+        });
+    resp.response
+}
+
+fn gradient_strip(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 3.0), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    let stops = [(255u8, 92u8, 77u8), (235, 70, 159), (131, 65, 239), (63, 104, 249)];
+    let n = 28;
+    for i in 0..n {
+        let t = (i as f32) / (n - 1) as f32 * 3.0;
+        let seg = (t.floor() as usize).min(2);
+        let frac = t - seg as f32;
+        let a = stops[seg];
+        let b = stops[seg + 1];
+        let lerp = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * frac).round() as u8;
+        let col = egui::Color32::from_rgb(lerp(a.0, b.0), lerp(a.1, b.1), lerp(a.2, b.2));
+        let x0 = rect.min.x + rect.width() * (i as f32) / (n as f32);
+        let x1 = rect.min.x + rect.width() * ((i + 1) as f32) / (n as f32) + 1.0;
+        painter.rect_filled(
+            egui::Rect::from_min_max(egui::pos2(x0, rect.min.y), egui::pos2(x1, rect.max.y)),
+            0.0,
+            col,
+        );
+    }
+}
+
+fn nav_row(ui: &mut egui::Ui, text: &str, active: bool) -> egui::Response {
+    let fill = if active {
+        egui::Color32::from_rgb(32, 32, 38)
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    egui::Frame::none()
+        .fill(fill)
+        .corner_radius(egui::CornerRadius::same(8.0))
+        .inner_margin(egui::Margin::symmetric(10.0, 0.0))
+        .show(ui, |ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), 38.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    if active {
+                        ui.label(bold_text(text, 15.0));
+                    } else {
+                        ui.label(
+                            egui::RichText::new(text)
+                                .size(15.0)
+                                .color(egui::Color32::from_rgb(170, 174, 184)),
+                        );
+                    }
+                },
+            );
+        })
+        .response
 }
 
 impl eframe::App for App {
@@ -2249,269 +2671,295 @@ impl eframe::App for App {
             return;
         }
 
-        // Верхняя панель: бренд, вкладки, регион, развёрнутый вид.
-        egui::TopBottomPanel::top("topbar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
+        // Верхняя панель: логотип, поиск, регион, развёрнутый вид.
+        egui::TopBottomPanel::top("topbar")
+            .frame(
                 egui::Frame::none()
-                    .fill(egui::Color32::from_rgb(250, 140, 30))
-                    .inner_margin(egui::Margin::same(7.0))
-                    .show(ui, |ui| {
-                        ui.label(egui::RichText::new("♪").color(egui::Color32::WHITE).strong());
+                    .fill(egui::Color32::BLACK)
+                    .inner_margin(egui::Margin::symmetric(14.0, 10.0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    egui::Frame::none()
+                        .fill(egui::Color32::from_rgb(255, 233, 0))
+                        .corner_radius(egui::CornerRadius::same(8.0))
+                        .inner_margin(egui::Margin::symmetric(9.0, 5.0))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new("♪")
+                                    .color(egui::Color32::BLACK)
+                                    .strong()
+                                    .size(16.0),
+                            );
+                        });
+                    ui.label(bold_text("Яндекс Радио", 20.0));
+                    ui.add_space(18.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.search)
+                            .hint_text("Поиск станций и городов…")
+                            .desired_width(380.0),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let rname = self.region_name_for(&self.region_filter.clone());
+                        let region_btn = if self.regions_open {
+                            format!("Регион: {rname} ▴")
+                        } else {
+                            format!("Регион: {rname} ▾")
+                        };
+                        if ui.button(region_btn).clicked() {
+                            self.regions_open = !self.regions_open;
+                        }
+                        if self.selected.is_some() && ui.button("Во весь экран").clicked() {
+                            self.expanded = true;
+                        }
                     });
-                ui.label(bold_text("Яндекс Радио", 20.0));
-                ui.separator();
-                ui.selectable_value(&mut self.tab, Tab::Radio, "Радио");
-                ui.selectable_value(&mut self.tab, Tab::Favorites, "Избранное");
-                ui.selectable_value(&mut self.tab, Tab::Settings, "Настройки");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let region_btn = if self.regions_open {
-                        format!("Регион: {} ▴", self.region_name_for(&self.region_filter.clone()))
-                    } else {
-                        format!("Регион: {} ▾", self.region_name_for(&self.region_filter.clone()))
-                    };
-                    if ui.button(region_btn).clicked() {
-                        self.regions_open = !self.regions_open;
-                    }
-                    if self.selected.is_some() && ui.button("Во весь экран").clicked() {
-                        self.expanded = true;
-                    }
                 });
+                gradient_strip(ui);
             });
-        });
 
         // Сворачивающаяся панель регионов.
         if self.regions_open && self.tab != Tab::Settings {
             let regions_snapshot = self.regions.clone();
             let mut chosen_region: Option<String> = None;
-            egui::TopBottomPanel::top("regions").show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.region_search)
-                            .hint_text("Поиск региона")
-                            .desired_width(200.0),
-                    );
-                    if self.catalog_loading {
-                        let frac = if self.catalog_regions_total > 0 {
-                            self.catalog_regions_done as f32 / self.catalog_regions_total as f32
+            egui::TopBottomPanel::top("regions")
+                .frame(
+                    egui::Frame::none()
+                        .fill(egui::Color32::from_rgb(18, 18, 18))
+                        .inner_margin(egui::Margin::same(14.0)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.region_search)
+                                .hint_text("Поиск региона")
+                                .desired_width(200.0),
+                        );
+                        if self.catalog_loading {
+                            let frac = if self.catalog_regions_total > 0 {
+                                self.catalog_regions_done as f32 / self.catalog_regions_total as f32
+                            } else {
+                                0.0
+                            };
+                            ui.add(egui::ProgressBar::new(frac).text(format!(
+                                "Каталог: {}/{} регионов",
+                                self.catalog_regions_done, self.catalog_regions_total
+                            )));
                         } else {
-                            0.0
-                        };
-                        ui.add(egui::ProgressBar::new(frac).text(format!(
-                            "Каталог: {}/{} регионов",
-                            self.catalog_regions_done, self.catalog_regions_total
-                        )));
-                    } else {
-                        ui.label(format!("В каталоге: {} станций", self.catalog.len()));
-                    }
-                });
-                let needle = self.region_search.to_lowercase();
-                egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .selectable_label(self.region_filter == "all", "Все регионы")
-                            .clicked()
-                        {
-                            chosen_region = Some("all".to_string());
-                        }
-                        for (slug, name) in &regions_snapshot {
-                            if !needle.is_empty() && !name.to_lowercase().contains(&needle) {
-                                continue;
-                            }
-                            if ui
-                                .selectable_label(self.region_filter == *slug, name.as_str())
-                                .clicked()
-                            {
-                                chosen_region = Some(slug.clone());
-                            }
+                            ui.label(format!("В каталоге: {} станций", self.catalog.len()));
                         }
                     });
+                    let needle = self.region_search.to_lowercase();
+                    egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .selectable_label(self.region_filter == "all", "Все регионы")
+                                .clicked()
+                            {
+                                chosen_region = Some("all".to_string());
+                            }
+                            for (slug, name) in &regions_snapshot {
+                                if !needle.is_empty() && !name.to_lowercase().contains(&needle) {
+                                    continue;
+                                }
+                                if ui
+                                    .selectable_label(self.region_filter == *slug, name.as_str())
+                                    .clicked()
+                                {
+                                    chosen_region = Some(slug.clone());
+                                }
+                            }
+                        });
+                    });
                 });
-            });
             if let Some(slug) = chosen_region {
                 self.region_filter = slug;
             }
         }
 
-        if self.tab == Tab::Settings {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    self.settings_ui(ui);
-                });
-            });
-            self.update_tray_texts();
-            ctx.request_repaint_after(Duration::from_millis(300));
-            return;
-        }
+        // Сайдбар: навигация, недавние, жанры, быстрые регионы.
+        egui::SidePanel::left("sidebar")
+            .default_width(248.0)
+            .frame(
+                egui::Frame::none()
+                    .fill(egui::Color32::BLACK)
+                    .inner_margin(egui::Margin::same(12.0)),
+            )
+            .show(ctx, |ui| {
+                if nav_row(ui, "Главная", self.tab == Tab::Radio).clicked() {
+                    self.tab = Tab::Radio;
+                }
+                if nav_row(ui, "Избранное", self.tab == Tab::Favorites).clicked() {
+                    self.tab = Tab::Favorites;
+                }
+                if nav_row(ui, "Настройки", self.tab == Tab::Settings).clicked() {
+                    self.tab = Tab::Settings;
+                }
+                ui.separator();
+                ui.add_space(4.0);
 
-        let filtered = self.filtered_indices();
-        let filtered_len = filtered.len();
-        egui::SidePanel::left("sidebar").default_width(300.0).show(ctx, |ui| {
-            ui.label(bold_text(if self.tab == Tab::Favorites { "Избранное" } else { "Станции" }, 17.0));
-            ui.add(
-                egui::TextEdit::singleline(&mut self.search)
-                    .hint_text("Поиск: станция или город…")
-                    .desired_width(f32::INFINITY),
-            );
-            // Жанры — горизонтальные чипсы.
-            let genres_snapshot = self.genres_list.clone();
-            ui.horizontal_wrapped(|ui| {
-                if ui.selectable_label(self.genre_filter.is_empty(), "Все жанры").clicked() {
-                    self.genre_filter.clear();
-                }
-                for (slug, name) in &genres_snapshot {
-                    if ui
-                        .selectable_label(self.genre_filter == *slug, name.as_str())
-                        .clicked()
-                    {
-                        self.genre_filter = slug.clone();
-                    }
-                }
-            });
-            if self.catalog_loading {
-                let frac = if self.catalog_regions_total > 0 {
-                    self.catalog_regions_done as f32 / self.catalog_regions_total as f32
-                } else {
-                    0.0
-                };
-                ui.add(egui::ProgressBar::new(frac).text(format!(
-                    "Загрузка каталога: {}/{} регионов…",
-                    self.catalog_regions_done, self.catalog_regions_total
-                )));
-            } else {
-                ui.label(format!("Показано: {filtered_len} • всего: {}", self.catalog.len()));
-            }
-            ui.separator();
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show_rows(ui, 52.0, filtered_len, |ui, range| {
-                    for vi in range {
-                        let Some(&idx) = filtered.get(vi) else {
+                let recent_slugs = self.settings.recent.clone();
+                if !recent_slugs.is_empty() && self.tab == Tab::Radio {
+                    ui.label(
+                        egui::RichText::new("НЕДАВНО СЛУШАЛИ")
+                            .small()
+                            .color(egui::Color32::from_rgb(130, 134, 144)),
+                    );
+                    for slug in recent_slugs.iter().take(6) {
+                        let Some(entry) = self.catalog.iter().find(|e| &e.slug == slug).cloned() else {
                             continue;
                         };
-                        let entry = self.catalog[idx].clone();
-                        let sel = self.selected.as_deref() == Some(entry.slug.as_str());
-                        let row_fill = if sel {
-                            egui::Color32::from_rgb(66, 44, 20)
-                        } else {
-                            egui::Color32::TRANSPARENT
-                        };
-                        let mut fav_clicked = false;
-                        let mut row_clicked = false;
+                        let key = format!("logo:{}", entry.slug);
+                        let mut clicked = false;
                         egui::Frame::none()
-                            .fill(row_fill)
-                            .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+                            .inner_margin(egui::Margin::symmetric(6.0, 4.0))
                             .show(ui, |ui| {
                                 let resp = ui.horizontal(|ui| {
-                                    let key = format!("logo:{}", entry.slug);
                                     if !self.textures.contains_key(&key) {
                                         self.spawn_logo(key.clone(), entry.logo.clone());
                                     }
-                                    self.tex_image(ui, &key, 40.0);
+                                    self.tex_image(ui, &key, 32.0);
                                     ui.vertical(|ui| {
-                                        ui.label(bold_text(&entry.name, 15.0));
-                                        let mut sub = entry.compact_name.clone();
-                                        if !entry.frequency.is_empty() {
-                                            sub.push_str(&format!(" • {} FM", entry.frequency));
-                                        }
+                                        ui.add(egui::Label::new(bold_text(&entry.name, 14.0)).truncate());
                                         ui.label(
-                                            egui::RichText::new(sub)
+                                            egui::RichText::new(entry.compact_name.as_str())
                                                 .small()
-                                                .color(egui::Color32::from_rgb(150, 158, 168)),
+                                                .color(egui::Color32::from_rgb(150, 154, 162)),
                                         );
                                     });
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        let is_fav = self.favorites.contains(&entry.slug);
-                                        let col = if is_fav {
-                                            egui::Color32::from_rgb(250, 140, 30)
-                                        } else {
-                                            egui::Color32::from_rgb(110, 118, 128)
-                                        };
-                                        if ui.button(egui::RichText::new("♥").color(col).size(17.0)).clicked() {
-                                            fav_clicked = true;
-                                        }
-                                    });
                                 });
-                                row_clicked = resp.response.clicked();
+                                clicked = resp.response.clicked();
                             });
-                        if fav_clicked {
-                            self.toggle_favorite(&entry.slug);
-                        } else if row_clicked {
-                            let slug = entry.slug.clone();
-                            self.select_entry(&slug, true);
+                        if clicked {
+                            let s = entry.slug.clone();
+                            self.select_entry(&s, true);
                         }
-                        let _ = sel;
                     }
-                });
-        });
+                    ui.separator();
+                }
 
-        egui::TopBottomPanel::bottom("footer").show(ctx, |ui| {
-            ui.small(format!(
-                "Станций в каталоге: {} • radio.yandex.ru • без подписки и входа • неофициальный клиент",
-                self.catalog.len()
-            ));
-        });
-
-        egui::CentralPanel::default().show(ctx, |ui| {
-            match self.tab {
-                Tab::Favorites => {
-                    ui.label(bold_text("Избранное", 22.0));
-                    let favs: Vec<CatalogEntry> = self
-                        .catalog
-                        .iter()
-                        .filter(|e| self.favorites.contains(&e.slug))
-                        .cloned()
-                        .collect();
-                    if favs.is_empty() {
-                        ui.label("Пока пусто — нажмите ♥ у станции в списке слева.");
-                        return;
-                    }
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        for chunk in favs.chunks(3) {
-                            ui.horizontal(|ui| {
-                                for entry in chunk {
-                                    let slug = entry.slug.clone();
-                                    egui::Frame::none()
-                                        .fill(egui::Color32::from_rgb(23, 28, 35))
-                                        .inner_margin(egui::Margin::same(10.0))
-                                        .show(ui, |ui| {
-                                            ui.set_width(180.0);
-                                            ui.vertical_centered(|ui| {
-                                                let key = format!("logo:{}", slug);
-                                                if !self.textures.contains_key(&key) {
-                                                    self.spawn_logo(key.clone(), entry.logo.clone());
-                                                }
-                                                self.tex_image(ui, &key, 72.0);
-                                                ui.label(bold_text(&entry.name, 15.0));
-                                                ui.label(
-                                                    egui::RichText::new(entry.compact_name.as_str())
-                                                        .small()
-                                                        .color(egui::Color32::from_rgb(160, 168, 178)),
-                                                );
-                                                ui.horizontal(|ui| {
-                                                    if ui.button("▶ Играть").clicked() {
-                                                        self.select_entry(&slug, true);
-                                                    }
-                                                    if ui.button("⛶ Экран").clicked() {
-                                                        self.select_entry(&slug, false);
-                                                        self.expanded = true;
-                                                    }
-                                                    if ui.button("♥").clicked() {
-                                                        self.toggle_favorite(&slug);
-                                                    }
-                                                });
-                                            });
-                                        });
-                                }
-                            });
-                            ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new("ЖАНРЫ")
+                        .small()
+                        .color(egui::Color32::from_rgb(130, 134, 144)),
+                );
+                let genres_snapshot = self.genres_list.clone();
+                egui::ScrollArea::vertical()
+                    .max_height(190.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        if nav_row(ui, "Все жанры", self.genre_filter.is_empty()).clicked() {
+                            self.genre_filter.clear();
+                        }
+                        for (slug, name) in &genres_snapshot {
+                            if nav_row(ui, name.as_str(), self.genre_filter == *slug).clicked() {
+                                self.genre_filter = slug.clone();
+                            }
                         }
                     });
+                ui.separator();
+                ui.label(
+                    egui::RichText::new("РЕГИОНЫ")
+                        .small()
+                        .color(egui::Color32::from_rgb(130, 134, 144)),
+                );
+                for (slug, name) in [
+                    ("all", "Все регионы"),
+                    ("russia", "Россия"),
+                    ("moscow", "Москва"),
+                    ("saint-petersburg", "Санкт-Петербург"),
+                ] {
+                    if nav_row(ui, name, self.region_filter == slug).clicked() {
+                        self.region_filter = slug.to_string();
+                    }
                 }
-                _ => {
-                    self.hero_ui(ui);
+                if nav_row(ui, "Все города…", self.regions_open).clicked() {
+                    self.regions_open = !self.regions_open;
                 }
-            }
-        });
+                let spare = (ui.available_height() - 64.0).max(0.0);
+                ui.allocate_space(egui::vec2(0.0, spare));
+                if self.catalog_loading {
+                    let frac = if self.catalog_regions_total > 0 {
+                        self.catalog_regions_done as f32 / self.catalog_regions_total as f32
+                    } else {
+                        0.0
+                    };
+                    ui.add(egui::ProgressBar::new(frac).text(format!(
+                        "Каталог: {}/{} регионов",
+                        self.catalog_regions_done, self.catalog_regions_total
+                    )));
+                } else {
+                    ui.label(
+                        egui::RichText::new(format!("Станций: {}", self.catalog.len()))
+                            .small()
+                            .color(egui::Color32::from_rgb(120, 124, 132)),
+                    );
+                }
+                ui.label(
+                    egui::RichText::new("YamRadio 0.4.0")
+                        .small()
+                        .color(egui::Color32::from_rgb(90, 94, 102)),
+                );
+            });
+
+        // Нижний плеер-бар (как в официальном приложении).
+        egui::TopBottomPanel::bottom("playerbar")
+            .frame(
+                egui::Frame::none()
+                    .fill(egui::Color32::from_rgb(20, 20, 20))
+                    .inner_margin(egui::Margin::same(12.0)),
+            )
+            .show(ctx, |ui| {
+                self.bottom_bar_ui(ui);
+            });
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(egui::Color32::from_rgb(18, 18, 18)))
+            .show(ctx, |ui| {
+                match self.tab {
+                    Tab::Settings => {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            self.settings_ui(ui);
+                        });
+                    }
+                    Tab::Favorites => {
+                        ui.horizontal(|ui| {
+                            ui.label(bold_text("Избранное", 24.0));
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} станций",
+                                    self.favorites.len()
+                                ))
+                                .color(egui::Color32::from_rgb(150, 154, 162)),
+                            );
+                        });
+                        ui.add_space(8.0);
+                        let filtered = self.filtered_indices();
+                        self.grid_ui(ui, &filtered);
+                    }
+                    Tab::Radio => {
+                        let filtered = self.filtered_indices();
+                        ui.horizontal(|ui| {
+                            let title = if !self.search.trim().is_empty() {
+                                "Результаты поиска".to_string()
+                            } else if !self.genre_filter.is_empty() {
+                                self.genre_name(&self.genre_filter.clone())
+                            } else {
+                                "Все станции".to_string()
+                            };
+                            ui.label(bold_text(&title, 24.0));
+                            ui.label(
+                                egui::RichText::new(format!("{} станций", filtered.len()))
+                                    .color(egui::Color32::from_rgb(150, 154, 162)),
+                            );
+                            if self.catalog_loading {
+                                ui.label("загрузка каталога…");
+                            }
+                        });
+                        ui.add_space(8.0);
+                        self.grid_ui(ui, &filtered);
+                    }
+                }
+            });
 
         self.update_tray_texts();
         ctx.request_repaint_after(Duration::from_millis(300));
