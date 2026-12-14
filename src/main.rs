@@ -11,8 +11,9 @@
 
 use eframe::egui;
 use reqwest::blocking::Client;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
@@ -186,7 +187,7 @@ fn fetch_stations(client: &Client, region: &str) -> Res<Vec<StationItem>> {
 }
 
 /// Возвращает (потоки станции, shortSlug потока по умолчанию).
-fn fetch_station_detail(client: &Client, slug: &str, region: &str) -> Res<(Vec<StreamItem>, Option<String>)> {
+fn fetch_station_detail(client: &Client, slug: &str, region: &str) -> Res<(Vec<StreamItem>, Option<String>, String)> {
     let v = api_get(client, &format!("/v1/stations/{slug}?userRegion={region}"))?;
     let streams = v
         .get("streams")
@@ -217,7 +218,13 @@ fn fetch_station_detail(client: &Client, slug: &str, region: &str) -> Res<(Vec<S
         })
         .unwrap_or_default();
     let default_short = v.get("userDefaultStreamSlug").and_then(|x| x.as_str()).map(String::from);
-    Ok((streams, default_short))
+    let description = strip_html(
+        v.get("cardInfo")
+            .and_then(|c| c.get("description"))
+            .and_then(|d| d.as_str())
+            .unwrap_or(""),
+    );
+    Ok((streams, default_short, description))
 }
 
 fn fetch_stream_url(client: &Client, station_slug: &str, stream_slug: &str) -> Res<String> {
@@ -584,11 +591,11 @@ fn http_bytes(client: &Client, url: &str) -> Res<Vec<u8>> {
     resp.bytes().map(|b| b.to_vec()).map_err(|e| format!("сеть: {e}"))
 }
 
-fn hls_worker(client: Client, master_url: String, shared: Arc<Shared>, stop: Arc<AtomicBool>) {
+fn hls_worker(client: Client, master_url: String, shared: Arc<Shared>, stop: Arc<AtomicBool>, quality: String) {
     let run = |client: &Client, shared: &Shared, stop: &AtomicBool| -> Res<()> {
         let master_text = http_text(client, &master_url)?;
         let variants = parse_master_playlist(&master_text);
-        let variant = pick_variant(&variants).ok_or("в мастер-плейлисте нет вариантов аудио")?;
+        let variant = pick_variant_quality(&variants, &quality).ok_or("в мастер-плейлисте нет вариантов аудио")?;
         let media_url = resolve_url(&master_url, &variant.url);
         let mut demuxer = TsDemuxer::default();
         let mut next_seq: Option<u64> = None;
@@ -804,6 +811,354 @@ fn create_tray() -> Option<TrayParts> {
     Some(TrayParts { icon: tray, play_item, title_item })
 }
 
+// ---------- настройки, кэш каталога, каталог всех станций ----------
+
+fn config_dir() -> std::path::PathBuf {
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        if !appdata.is_empty() {
+            return std::path::PathBuf::from(appdata).join("yam-radio");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            return std::path::PathBuf::from(home).join(".config").join("yam-radio");
+        }
+    }
+    std::path::PathBuf::from(".yam-radio")
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct Settings {
+    volume: f32,
+    quality: String,
+    autostart: bool,
+    last_station: String,
+    last_stream: String,
+    favorites: Vec<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            volume: 0.8,
+            quality: "auto".to_string(),
+            autostart: false,
+            last_station: String::new(),
+            last_stream: String::new(),
+            favorites: Vec::new(),
+        }
+    }
+}
+
+fn settings_path() -> std::path::PathBuf {
+    config_dir().join("settings.json")
+}
+
+fn load_settings() -> Settings {
+    let mut s: Settings = std::fs::read_to_string(settings_path())
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    if !(0.0..=1.0).contains(&s.volume) {
+        s.volume = 0.8;
+    }
+    if !matches!(s.quality.as_str(), "auto" | "high" | "mid" | "low") {
+        s.quality = "auto".to_string();
+    }
+    s
+}
+
+fn save_settings(s: &Settings) {
+    let _ = std::fs::create_dir_all(config_dir());
+    if let Ok(text) = serde_json::to_string_pretty(s) {
+        let _ = std::fs::write(settings_path(), text);
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct CatalogEntry {
+    slug: String,
+    station_slug: String,
+    station_name: String,
+    short_slug: String,
+    name: String,
+    compact_name: String,
+    logo: String,
+    theme_color: String,
+    frequency: String,
+    region_slug: String,
+    region_name: String,
+    genres: Vec<String>,
+    listeners: i64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CatalogCache {
+    fetched_at: u64,
+    entries: Vec<CatalogEntry>,
+}
+
+fn catalog_cache_path() -> std::path::PathBuf {
+    config_dir().join("catalog.json")
+}
+
+fn load_catalog_cache() -> Option<(u64, Vec<CatalogEntry>)> {
+    let text = std::fs::read_to_string(catalog_cache_path()).ok()?;
+    let cache: CatalogCache = serde_json::from_str(&text).ok()?;
+    if cache.entries.is_empty() {
+        return None;
+    }
+    Some((cache.fetched_at, cache.entries))
+}
+
+fn save_catalog_cache(entries: &[CatalogEntry]) {
+    let _ = std::fs::create_dir_all(config_dir());
+    let cache = CatalogCache { fetched_at: now_unix(), entries: entries.to_vec() };
+    if let Ok(text) = serde_json::to_string(&cache) {
+        let _ = std::fs::write(catalog_cache_path(), text);
+    }
+}
+
+fn pct_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn pick_variant_quality(variants: &[Variant], quality: &str) -> Option<&Variant> {
+    match quality {
+        "high" => variants
+            .iter()
+            .filter(|v| v.codecs.contains("mp4a.40.2"))
+            .max_by_key(|v| v.bandwidth)
+            .or_else(|| variants.iter().max_by_key(|v| v.bandwidth)),
+        "mid" => variants
+            .iter()
+            .filter(|v| v.codecs.contains("mp4a.40.5"))
+            .max_by_key(|v| v.bandwidth)
+            .or_else(|| {
+                let mut sorted: Vec<&Variant> = variants.iter().collect();
+                sorted.sort_by_key(|v| v.bandwidth);
+                sorted.get(sorted.len() / 2).copied()
+            }),
+        "low" => variants.iter().min_by_key(|v| v.bandwidth),
+        _ => pick_variant(variants),
+    }
+}
+
+fn strip_html(s: &str) -> String {
+    let pre = s.replace("\u{3c}br\u{3e}", "\n").replace("\u{3c}br/\u{3e}", "\n").replace("\u{3c}br /\u{3e}", "\n");
+    let mut out = String::new();
+    let mut in_tag = false;
+    for ch in pre.chars() {
+        match ch {
+            '\u{3c}' => in_tag = true,
+            '\u{3e}' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .trim()
+        .to_string()
+}
+
+fn fetch_genres(client: &Client) -> Vec<(String, String)> {
+    let Ok(v) = api_get(client, "/v1/genres") else {
+        return Vec::new();
+    };
+    v.get("genres")
+        .and_then(|g| g.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|g| {
+                    let slug = str_of(g, "slug");
+                    if slug.is_empty() {
+                        None
+                    } else {
+                        Some((slug, str_of(g, "name")))
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_region_streams(v: &Value, source_region: &str) -> Vec<CatalogEntry> {
+    let Some(arr) = v.get("streams").and_then(|s| s.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for s in arr {
+        let slug = str_of(s, "slug");
+        if slug.is_empty() {
+            continue;
+        }
+        let short_slug = str_of(s, "shortSlug");
+        let compact = s.get("compactStation").cloned().unwrap_or(Value::Null);
+        let card = s.get("cardInfo").cloned().unwrap_or(Value::Null);
+        let station_slug = {
+            let cs = str_of(&compact, "slug");
+            if !cs.is_empty() {
+                cs
+            } else if !short_slug.is_empty() && slug.ends_with(&format!("-{short_slug}")) {
+                slug[..slug.len() - short_slug.len() - 1].to_string()
+            } else {
+                slug.clone()
+            }
+        };
+        let station_name = {
+            let n = str_of(&compact, "name");
+            if n.is_empty() {
+                str_of(s, "name")
+            } else {
+                n
+            }
+        };
+        let mut logo = parse_logo_sized(&compact, "200x200");
+        if logo.is_empty() {
+            logo = parse_logo_sized(&card, "200x200");
+        }
+        if logo.is_empty() {
+            logo = sized_image(&str_of(s, "logo"), "200x200");
+        }
+        let theme_color = {
+            let t = str_of(&compact, "themeColor");
+            if t.is_empty() {
+                str_of(&card, "themeColor")
+            } else {
+                t
+            }
+        };
+        let frequency = match s.get("frequency") {
+            Some(Value::Number(n)) => n.to_string(),
+            Some(Value::String(x)) => x.clone(),
+            _ => String::new(),
+        };
+        let region_slug = {
+            let r = s.pointer("/region/slug").and_then(|x| x.as_str()).unwrap_or("");
+            if r.is_empty() {
+                source_region.to_string()
+            } else {
+                r.to_string()
+            }
+        };
+        let region_name = {
+            let r = s.pointer("/region/name").and_then(|x| x.as_str()).unwrap_or("");
+            if r.is_empty() {
+                str_of(s, "compactName")
+            } else {
+                r.to_string()
+            }
+        };
+        let genres: Vec<String> = s
+            .get("genres")
+            .and_then(|g| g.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|g| {
+                        let slug = str_of(g, "slug");
+                        if slug.is_empty() {
+                            None
+                        } else {
+                            Some(slug)
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let listeners = s
+            .pointer("/compactStation/listeners/count")
+            .and_then(|c| c.as_i64())
+            .unwrap_or(0);
+        out.push(CatalogEntry {
+            slug,
+            station_slug,
+            station_name,
+            short_slug,
+            name: str_of(s, "name"),
+            compact_name: str_of(s, "compactName"),
+            logo,
+            theme_color,
+            frequency,
+            region_slug,
+            region_name,
+            genres,
+            listeners,
+        });
+    }
+    out
+}
+
+fn fetch_region_entries(client: &Client, region_slug: &str) -> Vec<CatalogEntry> {
+    match api_get(client, &format!("/v1/regions/{}/streams", pct_encode(region_slug))) {
+        Ok(v) => parse_region_streams(&v, region_slug),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn dedup_catalog(entries: Vec<CatalogEntry>) -> Vec<CatalogEntry> {
+    fn score(e: &CatalogEntry) -> i32 {
+        (e.region_slug == "russia") as i32 * 2
+            + (!e.logo.is_empty()) as i32
+            + (!e.genres.is_empty()) as i32
+    }
+    let mut map: HashMap<String, CatalogEntry> = HashMap::new();
+    for e in entries {
+        match map.get(&e.slug) {
+            Some(old) if score(old) >= score(&e) => {}
+            _ => {
+                map.insert(e.slug.clone(), e);
+            }
+        }
+    }
+    let mut out: Vec<CatalogEntry> = map.into_values().collect();
+    out.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.compact_name.cmp(&b.compact_name))
+    });
+    out
+}
+
+fn parse_hex_color(s: &str) -> Option<egui::Color32> {
+    let hex = s.trim().strip_prefix('#')?;
+    if hex.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some(egui::Color32::from_rgb(r, g, b))
+}
+
+fn darken(c: egui::Color32, num: u32, den: u32) -> egui::Color32 {
+    let f = |v: u8| ((v as u32 * num / den) + 10) as u8;
+    egui::Color32::from_rgb(f(c.r()), f(c.g()), f(c.b()))
+}
+
+fn bold_text(s: &str, size: f32) -> egui::RichText {
+    egui::RichText::new(s).font(egui::FontId::new(size, egui::FontFamily::Name("noto-bold".into())))
+}
+
 // ---------- фоновые сообщения в GUI ----------
 
 struct PlayerParts {
@@ -817,12 +1172,23 @@ struct PlayerParts {
 
 enum Msg {
     Regions(Vec<(String, String)>),
-    Stations(Vec<StationItem>),
-    Streams { station: String, streams: Vec<StreamItem>, default_short: Option<String> },
+    GenresIn(Vec<(String, String)>),
+    CatalogStart { total: usize, parts: usize },
+    RegionDone,
+    CatalogChunk(Vec<CatalogEntry>),
+    About { station: String, text: String },
     PlayerReady(Box<PlayerParts>),
     PlayerErr(String),
     Meta(Option<TrackMeta>),
     Bytes { key: String, bytes: Vec<u8> },
+    Status(String),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Radio,
+    Favorites,
+    Settings,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -839,21 +1205,35 @@ struct App {
     rx: mpsc::Receiver<Msg>,
     output: Option<(rodio::OutputStream, rodio::OutputStreamHandle)>,
     regions: Vec<(String, String)>,
-    region_slug: String,
-    stations: Vec<StationItem>,
+    region_filter: String,
+    regions_open: bool,
+    region_search: String,
+    genres_list: Vec<(String, String)>,
+    genre_filter: String,
+    catalog: Vec<CatalogEntry>,
+    catalog_loading: bool,
+    catalog_regions_done: usize,
+    catalog_regions_total: usize,
+    catalog_parts_done: usize,
+    catalog_parts_total: usize,
+    catalog_buffer: Vec<CatalogEntry>,
+    cache_at: u64,
     search: String,
-    selected_station: Option<usize>,
-    streams: Vec<StreamItem>,
-    selected_stream: Option<usize>,
-    streams_for: String,
+    selected: Option<String>,
+    tab: Tab,
+    expanded: bool,
+    favorites: HashSet<String>,
+    settings: Settings,
+    detail_desc: String,
+    detail_station: String,
+    about_cache: HashMap<String, String>,
     state: PlayState,
     player: Option<PlayerParts>,
     pending_station: String,
     pending_stream: String,
-    volume: f32,
     now: Option<TrackMeta>,
     textures: HashMap<String, egui::TextureHandle>,
-    logo_requested: std::collections::HashSet<String>,
+    logo_requested: HashSet<String>,
     tray: Option<TrayParts>,
     quitting: bool,
     tray_text: String,
@@ -863,109 +1243,178 @@ struct App {
     last_restart: Instant,
     listen_base: Duration,
     listen_started: Option<Instant>,
+    autostart_pending: bool,
 }
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        // Шрифт с кириллицей (Noto Sans) — дефолтные шрифты egui её не покрывают.
         let mut fonts = egui::FontDefinitions::default();
         fonts.font_data.insert(
             "noto".to_string(),
             egui::FontData::from_static(include_bytes!("../assets/fonts/NotoSans-Regular.ttf")).into(),
         );
+        fonts.font_data.insert(
+            "noto-bold".to_string(),
+            egui::FontData::from_static(include_bytes!("../assets/fonts/NotoSans-Bold.ttf")).into(),
+        );
         if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
             fam.insert(0, "noto".to_string());
         }
+        fonts.families.insert(
+            egui::FontFamily::Name("noto-bold".into()),
+            vec!["noto-bold".to_string()],
+        );
         cc.egui_ctx.set_fonts(fonts);
-        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+
+        let mut visuals = egui::Visuals::dark();
+        visuals.panel_fill = egui::Color32::from_rgb(17, 21, 26);
+        visuals.window_fill = egui::Color32::from_rgb(23, 28, 35);
+        visuals.selection.bg_fill = egui::Color32::from_rgb(122, 74, 14);
+        visuals.selection.stroke.color = egui::Color32::from_rgb(250, 140, 30);
+        cc.egui_ctx.set_visuals(visuals);
 
         let client = http_client().expect("http client");
         let (tx, rx) = mpsc::channel::<Msg>();
         let output = rodio::OutputStream::try_default().ok();
+        let settings = load_settings();
+        let favorites: HashSet<String> = settings.favorites.iter().cloned().collect();
+        let (cache_at, catalog) = load_catalog_cache().unwrap_or((0, Vec::new()));
         let mut app = Self {
             client,
             tx,
             rx,
             output,
             regions: Vec::new(),
-            region_slug: DEFAULT_REGION.to_string(),
-            stations: Vec::new(),
+            region_filter: "all".to_string(),
+            regions_open: false,
+            region_search: String::new(),
+            genres_list: Vec::new(),
+            genre_filter: String::new(),
+            catalog,
+            catalog_loading: false,
+            catalog_regions_done: 0,
+            catalog_regions_total: 0,
+            catalog_parts_done: 0,
+            catalog_parts_total: 0,
+            catalog_buffer: Vec::new(),
+            cache_at,
             search: String::new(),
-            selected_station: None,
-            streams: Vec::new(),
-            selected_stream: None,
-            streams_for: String::new(),
+            selected: None,
+            tab: Tab::Radio,
+            expanded: false,
+            favorites,
+            settings,
+            detail_desc: String::new(),
+            detail_station: String::new(),
+            about_cache: HashMap::new(),
             state: PlayState::Idle,
             player: None,
             pending_station: String::new(),
             pending_stream: String::new(),
-            volume: 0.8,
             now: None,
             textures: HashMap::new(),
-            logo_requested: std::collections::HashSet::new(),
+            logo_requested: HashSet::new(),
             tray: create_tray(),
             quitting: false,
             tray_text: String::new(),
-            status: "Загрузка списка станций…".to_string(),
+            status: "Загрузка каталога станций…".to_string(),
             error: None,
             last_meta_poll: Instant::now() - Duration::from_secs(60),
             last_restart: Instant::now(),
             listen_base: Duration::ZERO,
             listen_started: None,
+            autostart_pending: false,
         };
         if app.output.is_none() {
             app.error = Some("Нет звукового устройства".to_string());
+        }
+        app.autostart_pending = app.settings.autostart && !app.settings.last_stream.is_empty();
+        if !app.catalog.is_empty() {
+            app.status = format!("Станций в каталоге: {}", app.catalog.len());
+        }
+        // Восстановить последнюю станцию (без автозапуска — он ниже по флагу).
+        let restore = if app.catalog.iter().any(|e| e.slug == app.settings.last_stream) {
+            Some(app.settings.last_stream.clone())
+        } else if app.catalog.iter().any(|e| e.slug == "europa-plus-russia") {
+            Some("europa-plus-russia".to_string())
+        } else {
+            app.catalog.first().map(|e| e.slug.clone())
+        };
+        if let Some(slug) = restore {
+            app.select_entry(&slug, false);
         }
         let tx2 = app.tx.clone();
         let client2 = app.client.clone();
         std::thread::spawn(move || {
             let _ = tx2.send(Msg::Regions(fetch_regions(&client2).unwrap_or_default()));
         });
+        let tx3 = app.tx.clone();
+        let client3 = app.client.clone();
+        std::thread::spawn(move || {
+            let _ = tx3.send(Msg::GenresIn(fetch_genres(&client3)));
+        });
         app
     }
 
-    fn region_name(&self) -> String {
-        if self.region_slug == DEFAULT_REGION {
+    fn region_name_for(&self, slug: &str) -> String {
+        if slug == "all" {
+            return "Все регионы".to_string();
+        }
+        if slug == DEFAULT_REGION {
             return "Россия".to_string();
         }
         self.regions
             .iter()
-            .find(|(s, _)| *s == self.region_slug)
+            .find(|(s, _)| s == slug)
             .map(|(_, n)| n.clone())
-            .unwrap_or_else(|| self.region_slug.clone())
+            .unwrap_or_else(|| slug.to_string())
     }
 
-    fn spawn_stations(&self) {
-        let tx = self.tx.clone();
-        let client = self.client.clone();
-        let region = self.region_slug.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(match fetch_stations(&client, &region) {
-                Ok(st) => Msg::Stations(st),
-                Err(_) => Msg::Stations(Vec::new()),
-            });
-        });
+    fn genre_name(&self, slug: &str) -> String {
+        self.genres_list
+            .iter()
+            .find(|(s, _)| s == slug)
+            .map(|(_, n)| n.clone())
+            .unwrap_or_else(|| slug.to_string())
     }
 
-    fn select_station(&mut self, idx: usize) {
-        if self.selected_station == Some(idx) {
+    fn spawn_catalog_refresh(&mut self) {
+        if self.catalog_loading {
             return;
         }
-        self.selected_station = Some(idx);
-        self.streams.clear();
-        self.selected_stream = None;
-        self.streams_for = self.stations[idx].slug.clone();
-        let slug0 = self.stations[idx].slug.clone();
-        self.spawn_logo(format!("logo:{slug0}"), self.stations[idx].logo_url.clone());
-        self.spawn_logo(format!("logobig:{slug0}"), self.stations[idx].logo_big_url.clone());
+        self.catalog_loading = true;
+        self.catalog_regions_done = 0;
+        self.catalog_regions_total = 0;
+        self.catalog_parts_done = 0;
+        self.catalog_parts_total = 0;
+        self.catalog_buffer.clear();
         let tx = self.tx.clone();
         let client = self.client.clone();
-        let slug = self.stations[idx].slug.clone();
-        let region = self.region_slug.clone();
         std::thread::spawn(move || {
-            let (streams, default_short) =
-                fetch_station_detail(&client, &slug, &region).unwrap_or_default();
-            let _ = tx.send(Msg::Streams { station: slug, streams, default_short });
+            let regions = fetch_regions(&client).unwrap_or_default();
+            let mut slugs: Vec<String> = regions.into_iter().map(|(s, _)| s).filter(|s| !s.is_empty()).collect();
+            if !slugs.iter().any(|s| s == DEFAULT_REGION) {
+                slugs.insert(0, DEFAULT_REGION.to_string());
+            }
+            let total = slugs.len();
+            let workers = 8usize.min(total.max(1));
+            let _ = tx.send(Msg::CatalogStart { total, parts: workers });
+            let chunk_size = total.div_ceil(workers).max(1);
+            let chunks: Vec<Vec<String>> = slugs.chunks(chunk_size).map(|c| c.to_vec()).collect();
+            std::thread::scope(|scope| {
+                for chunk in chunks {
+                    let txc = tx.clone();
+                    let clientc = client.clone();
+                    scope.spawn(move || {
+                        let mut entries = Vec::new();
+                        for slug in &chunk {
+                            entries.extend(fetch_region_entries(&clientc, slug));
+                            let _ = txc.send(Msg::RegionDone);
+                        }
+                        let _ = txc.send(Msg::CatalogChunk(entries));
+                    });
+                }
+            });
         });
     }
 
@@ -983,14 +1432,80 @@ impl App {
         });
     }
 
-    fn current_slugs(&self) -> Option<(String, String)> {
-        let si = self.selected_station?;
-        let ti = self.selected_stream?;
-        Some((self.stations[si].slug.clone(), self.streams[ti].slug.clone()))
+    fn selected_entry(&self) -> Option<CatalogEntry> {
+        let slug = self.selected.as_ref()?;
+        self.catalog.iter().find(|e| &e.slug == slug).cloned()
+    }
+
+    fn select_entry(&mut self, slug: &str, play: bool) {
+        let Some(entry) = self.catalog.iter().find(|e| e.slug == slug).cloned() else {
+            return;
+        };
+        self.selected = Some(slug.to_string());
+        let big = entry.logo.replace("200x200", "400x400");
+        self.spawn_logo(format!("logobig:{slug}"), big);
+        if let Some(desc) = self.about_cache.get(&entry.station_slug) {
+            self.detail_desc = desc.clone();
+            self.detail_station = entry.station_slug.clone();
+        } else {
+            self.detail_desc.clear();
+            self.detail_station = entry.station_slug.clone();
+            let tx = self.tx.clone();
+            let client = self.client.clone();
+            let station = entry.station_slug.clone();
+            let region = entry.region_slug.clone();
+            std::thread::spawn(move || {
+                let text = fetch_station_detail(&client, &station, &region)
+                    .map(|(_, _, desc)| desc)
+                    .unwrap_or_default();
+                let _ = tx.send(Msg::About { station, text });
+            });
+        }
+        if play {
+            self.start_playback();
+        }
+    }
+
+    fn toggle_favorite(&mut self, slug: &str) {
+        if self.favorites.contains(slug) {
+            self.favorites.remove(slug);
+        } else {
+            self.favorites.insert(slug.to_string());
+        }
+        self.settings.favorites = self.favorites.iter().cloned().collect();
+        save_settings(&self.settings);
+    }
+
+    fn filtered_indices(&self) -> Vec<usize> {
+        let needle = self.search.trim().to_lowercase();
+        self.catalog
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                if self.tab == Tab::Favorites && !self.favorites.contains(&e.slug) {
+                    return false;
+                }
+                if self.region_filter != "all" && e.region_slug != self.region_filter {
+                    return false;
+                }
+                if !self.genre_filter.is_empty() && !e.genres.iter().any(|g| g == &self.genre_filter) {
+                    return false;
+                }
+                if !needle.is_empty()
+                    && !(e.name.to_lowercase().contains(&needle)
+                        || e.station_name.to_lowercase().contains(&needle)
+                        || e.compact_name.to_lowercase().contains(&needle))
+                {
+                    return false;
+                }
+                true
+            })
+            .map(|(i, _)| i)
+            .collect()
     }
 
     fn start_playback(&mut self) {
-        let Some((station, stream)) = self.current_slugs() else {
+        let Some(entry) = self.selected_entry() else {
             return;
         };
         if self.output.is_none() {
@@ -1000,12 +1515,15 @@ impl App {
         self.stop_player();
         self.state = PlayState::Loading;
         self.error = None;
-        self.status = "Подключение к потоку…".to_string();
-        self.pending_station = station.clone();
-        self.pending_stream = stream.clone();
+        self.status = format!("Подключение: {} ({})…", entry.name, entry.compact_name);
+        self.pending_station = entry.station_slug.clone();
+        self.pending_stream = entry.slug.clone();
         let tx = self.tx.clone();
         let client = self.client.clone();
-        let volume = self.volume;
+        let volume = self.settings.volume;
+        let quality = self.settings.quality.clone();
+        let station = entry.station_slug.clone();
+        let stream = entry.slug.clone();
         let handle = self.output.as_ref().unwrap().1.clone();
         std::thread::spawn(move || {
             let url = match fetch_stream_url(&client, &station, &stream) {
@@ -1021,7 +1539,7 @@ impl App {
                 let shared2 = shared.clone();
                 let stop2 = stop.clone();
                 let client2 = client.clone();
-                std::thread::spawn(move || hls_worker(client2, url, shared2, stop2))
+                std::thread::spawn(move || hls_worker(client2, url, shared2, stop2, quality))
             };
             let source = match HlsSource::new(shared.clone()) {
                 Ok(s) => s,
@@ -1071,6 +1589,13 @@ impl App {
     }
 
     fn toggle_pause(&mut self) {
+        if let Some(p) = &self.player {
+            let cur = p.stream.clone();
+            if self.selected.as_deref() != Some(cur.as_str()) {
+                self.start_playback();
+                return;
+            }
+        }
         match self.state {
             PlayState::Playing => {
                 if let Some(p) = &self.player {
@@ -1095,11 +1620,11 @@ impl App {
         if !force && self.last_meta_poll.elapsed() < Duration::from_secs(15) {
             return;
         }
-        let (station, stream) = if self.state == PlayState::Loading || self.player.is_some() {
+        let (station, stream) = if self.player.is_some() || self.state == PlayState::Loading {
             (self.pending_station.clone(), self.pending_stream.clone())
         } else {
-            match self.current_slugs() {
-                Some(v) => v,
+            match self.selected_entry() {
+                Some(e) => (e.station_slug.clone(), e.slug.clone()),
                 None => return,
             }
         };
@@ -1118,38 +1643,59 @@ impl App {
         match msg {
             Msg::Regions(regions) => {
                 self.regions = regions;
-                self.spawn_stations();
-            }
-            Msg::Stations(stations) => {
-                self.stations = stations;
-                self.status = format!("Станций: {}", self.stations.len());
-                let idx = self
-                    .stations
-                    .iter()
-                    .position(|s| s.slug == "europa-plus")
-                    .or(if self.stations.is_empty() { None } else { Some(0) });
-                if let Some(i) = idx {
-                    self.select_station(i);
+                let stale = self.cache_at == 0
+                    || now_unix().saturating_sub(self.cache_at) > 86_400;
+                if self.catalog.is_empty() || stale {
+                    self.spawn_catalog_refresh();
                 }
             }
-            Msg::Streams { station, streams, default_short } => {
-                if self.streams_for == station {
-                    self.streams = streams;
-                    self.selected_stream = default_short
-                        .as_ref()
-                        .and_then(|d| self.streams.iter().position(|s| &s.short_slug == d))
-                        .or_else(|| self.streams.iter().position(|s| s.short_slug == "russia"))
-                        .or_else(|| self.streams.iter().position(|s| s.slug.ends_with("-russia")))
-                        .or(if self.streams.is_empty() { None } else { Some(0) });
+            Msg::GenresIn(genres) => {
+                self.genres_list = genres;
+            }
+            Msg::CatalogStart { total, parts } => {
+                self.catalog_regions_total = total;
+                self.catalog_parts_total = parts;
+                self.catalog_regions_done = 0;
+                self.catalog_parts_done = 0;
+                self.catalog_buffer.clear();
+                self.catalog_loading = true;
+            }
+            Msg::RegionDone => {
+                self.catalog_regions_done = self.catalog_regions_done.saturating_add(1);
+            }
+            Msg::CatalogChunk(entries) => {
+                self.catalog_buffer.extend(entries);
+                self.catalog_parts_done += 1;
+                if self.catalog_parts_total > 0 && self.catalog_parts_done >= self.catalog_parts_total {
+                    self.catalog = dedup_catalog(std::mem::take(&mut self.catalog_buffer));
+                    self.cache_at = now_unix();
+                    save_catalog_cache(&self.catalog);
+                    self.catalog_loading = false;
+                    self.status = format!("Станций в каталоге: {}", self.catalog.len());
+                    if let Some(sel) = &self.selected.clone() {
+                        if !self.catalog.iter().any(|e| &e.slug == sel) {
+                            self.selected = None;
+                        }
+                    }
+                }
+            }
+            Msg::About { station, text } => {
+                if !text.is_empty() {
+                    self.about_cache.insert(station.clone(), text.clone());
+                }
+                if self.detail_station == station {
+                    self.detail_desc = text;
                 }
             }
             Msg::PlayerReady(parts) => {
                 if self.state != PlayState::Loading {
-                    // «Стоп» нажали, пока поток подключался: гасим воркер и выходим.
                     parts.stop.store(true, Ordering::Relaxed);
                     parts.shared.stop_with(None);
                     return;
                 }
+                self.settings.last_station = parts.station.clone();
+                self.settings.last_stream = parts.stream.clone();
+                save_settings(&self.settings);
                 self.listen_base = Duration::ZERO;
                 self.listen_started = Some(Instant::now());
                 self.player = Some(*parts);
@@ -1165,7 +1711,8 @@ impl App {
             }
             Msg::Meta(meta) => {
                 if let Some(m) = meta {
-                    let changed = self.now.as_ref().map(|n| n.track_id.clone()) != Some(m.track_id.clone());
+                    let changed =
+                        self.now.as_ref().map(|n| n.track_id.clone()) != Some(m.track_id.clone());
                     if changed {
                         let key = format!("meta:{}", m.track_id);
                         self.spawn_logo(key, m.cover_url.clone());
@@ -1180,11 +1727,14 @@ impl App {
                     let raw = rgba.into_raw();
                     let color = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &raw);
                     let tex = ctx.load_texture(&key, color, egui::TextureOptions::default());
-                    if self.textures.len() > 24 {
+                    if self.textures.len() > 48 {
                         self.textures.clear();
                     }
                     self.textures.insert(key, tex);
                 }
+            }
+            Msg::Status(s) => {
+                self.status = s;
             }
         }
     }
@@ -1193,22 +1743,18 @@ impl App {
         let Some(tray) = &self.tray else {
             return;
         };
-        let station_name = self
-            .selected_station
-            .and_then(|i| self.stations.get(i))
-            .map(|s| s.name.clone())
-            .unwrap_or_default();
+        let entry = self.selected_entry();
+        let station_disp = match &entry {
+            Some(e) => format!("{} ({})", e.name, e.compact_name),
+            None => "Яндекс Радио".to_string(),
+        };
         let title_text = match &self.now {
             Some(m) => format!("♪ {} – {}", m.artist, m.title),
-            None if station_name.is_empty() => "Яндекс Радио".to_string(),
-            None => station_name.clone(),
+            None => station_disp.clone(),
         };
-        let tip = if station_name.is_empty() {
-            title_text.clone()
-        } else if let Some(m) = &self.now {
-            format!("{station_name} — {} – {}", m.artist, m.title)
-        } else {
-            station_name.clone()
+        let tip = match &self.now {
+            Some(m) => format!("{station_disp} — {} – {}", m.artist, m.title),
+            None => station_disp.clone(),
         };
         let play_label = match self.state {
             PlayState::Playing => "Пауза",
@@ -1233,6 +1779,13 @@ impl App {
             }
     }
 
+    fn playing_selected(&self) -> bool {
+        match (&self.player, &self.selected) {
+            (Some(p), Some(sel)) => &p.stream == sel,
+            _ => false,
+        }
+    }
+
     fn tex_image(&self, ui: &mut egui::Ui, key: &str, size: f32) {
         if let Some(tex) = self.textures.get(key) {
             let img = egui::Image::new(egui::load::SizedTexture::new(tex.id(), tex.size_vec2()))
@@ -1242,6 +1795,349 @@ impl App {
             ui.label("♪");
         }
     }
+
+    fn subtitle_of(&self, e: &CatalogEntry) -> String {
+        let mut parts: Vec<String> = vec![e.compact_name.clone()];
+        if !e.frequency.is_empty() {
+            parts.push(format!("{} FM", e.frequency));
+        }
+        if e.listeners > 0 {
+            parts.push(format!("слушают: {}", e.listeners));
+        }
+        parts.join(" • ")
+    }
+
+    fn hero_ui(&mut self, ui: &mut egui::Ui) {
+        let Some(entry) = self.selected_entry() else {
+            ui.label("Выберите станцию в списке слева.");
+            return;
+        };
+        let slug = entry.slug.clone();
+        let is_fav = self.favorites.contains(&slug);
+        let theme = parse_hex_color(&entry.theme_color).unwrap_or(egui::Color32::from_rgb(250, 140, 30));
+        egui::Frame::new()
+            .fill(darken(theme, 1, 6))
+            .inner_margin(egui::Margin::same(16))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    self.tex_image(ui, &format!("logobig:{slug}"), 150.0);
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(bold_text(&entry.name, 26.0));
+                            let fav_col = if is_fav {
+                                egui::Color32::from_rgb(250, 140, 30)
+                            } else {
+                                egui::Color32::from_rgb(130, 138, 148)
+                            };
+                            if ui.button(egui::RichText::new("♥").color(fav_col).size(20.0)).clicked() {
+                                self.toggle_favorite(&slug);
+                            }
+                            if ui.button("На весь экран").clicked() {
+                                self.expanded = true;
+                            }
+                        });
+                        ui.label(egui::RichText::new(self.subtitle_of(&entry)).color(egui::Color32::from_rgb(160, 168, 178)));
+                        let genre_names: Vec<String> =
+                            entry.genres.iter().take(4).map(|g| self.genre_name(g)).collect();
+                        if !genre_names.is_empty() {
+                            ui.label(egui::RichText::new(genre_names.join(" • ")).small().color(egui::Color32::from_rgb(130, 138, 148)));
+                        }
+                        if self.playing_selected() {
+                            ui.horizontal(|ui| {
+                                match self.state {
+                                    PlayState::Playing => {
+                                        ui.label(egui::RichText::new("● LIVE").color(egui::Color32::RED).strong());
+                                    }
+                                    PlayState::Paused => {
+                                        ui.label(egui::RichText::new("❚❚ ПАУЗА").color(egui::Color32::from_rgb(255, 190, 80)).strong());
+                                    }
+                                    _ => {}
+                                }
+                                ui.label(format!("в эфире {}", fmt_clock(self.listen_elapsed())));
+                            });
+                        }
+                        match &self.now {
+                            Some(m) if self.playing_selected() => {
+                                ui.label(bold_text(&m.title, 20.0));
+                                ui.label(m.artist.as_str());
+                            }
+                            _ => {
+                                ui.label("Нажмите «Играть» — здесь появится текущий трек.");
+                            }
+                        }
+                    });
+                });
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    let play_label = match self.state {
+                        PlayState::Playing if self.playing_selected() => "❚❚ Пауза",
+                        PlayState::Loading => "Подключение…",
+                        _ => "▶ Играть",
+                    };
+                    let btn = egui::Button::new(egui::RichText::new(play_label).strong())
+                        .min_size(egui::vec2(130.0, 38.0));
+                    if ui.add(btn).clicked() && self.state != PlayState::Loading {
+                        self.toggle_pause();
+                    }
+                    if ui.button("■ Стоп").clicked() {
+                        self.stop_player();
+                        self.status = "Остановлено".to_string();
+                    }
+                    let vol_resp = ui.add(
+                        egui::Slider::new(&mut self.settings.volume, 0.0..=1.0)
+                            .text(format!("Громкость {}%", (self.settings.volume * 100.0).round() as u32))
+                            .custom_width(180.0),
+                    );
+                    if vol_resp.changed() {
+                        save_settings(&self.settings);
+                    }
+                    if let Some(p) = &self.player {
+                        p.sink.set_volume(self.settings.volume);
+                    }
+                });
+                if let Some(e) = &self.error {
+                    ui.label(egui::RichText::new(e.as_str()).color(egui::Color32::LIGHT_RED));
+                } else if self.state == PlayState::Loading
+                    || self.state == PlayState::Playing
+                    || self.state == PlayState::Paused
+                {
+                    ui.label(self.status.as_str());
+                }
+            });
+
+        // Потоки этого бренда по регионам (из каталога).
+        let brand: Vec<CatalogEntry> = self
+            .catalog
+            .iter()
+            .filter(|e| e.station_slug == entry.station_slug)
+            .cloned()
+            .collect();
+        if brand.len() > 1 {
+            ui.add_space(8.0);
+            ui.label(bold_text("Регионы этой станции:", 15.0));
+            ui.horizontal_wrapped(|ui| {
+                let mut clicked: Option<String> = None;
+                for b in &brand {
+                    let sel = Some(&b.slug) == self.selected.as_ref();
+                    if ui.selectable_label(sel, b.compact_name.as_str()).clicked() {
+                        clicked = Some(b.slug.clone());
+                    }
+                }
+                if let Some(s) = clicked {
+                    self.select_entry(&s, true);
+                }
+            });
+        }
+        if !self.detail_desc.is_empty() && self.detail_station == entry.station_slug {
+            ui.add_space(8.0);
+            ui.label(bold_text("О станции", 15.0));
+            egui::ScrollArea::vertical()
+                .max_height(140.0)
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(self.detail_desc.as_str())
+                            .color(egui::Color32::from_rgb(175, 182, 192)),
+                    );
+                });
+        }
+    }
+
+    fn render_expanded(&mut self, ctx: &egui::Context) {
+        let Some(entry) = self.selected_entry() else {
+            self.expanded = false;
+            return;
+        };
+        let slug = entry.slug.clone();
+        let theme = parse_hex_color(&entry.theme_color).unwrap_or(egui::Color32::from_rgb(250, 140, 30));
+        let bg = darken(theme, 1, 5);
+        let bg_top = darken(theme, 1, 3);
+        egui::TopBottomPanel::top("exp-top")
+            .frame(egui::Frame::new().fill(bg_top).inner_margin(egui::Margin::same(10)))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("← К списку станций").clicked() {
+                        self.expanded = false;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(bold_text(&entry.name, 18.0));
+                    });
+                });
+            });
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(bg))
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(28.0);
+                    self.tex_image(ui, &format!("logobig:{slug}"), 220.0);
+                    ui.add_space(14.0);
+                    ui.label(bold_text(&entry.name, 34.0));
+                    ui.label(egui::RichText::new(self.subtitle_of(&entry)).color(egui::Color32::from_rgb(190, 198, 208)));
+                    ui.add_space(8.0);
+                    if self.playing_selected() {
+                        ui.horizontal(|ui| {
+                            match self.state {
+                                PlayState::Playing => {
+                                    ui.label(egui::RichText::new("● LIVE").color(egui::Color32::RED).strong());
+                                }
+                                PlayState::Paused => {
+                                    ui.label(egui::RichText::new("❚❚ ПАУЗА").color(egui::Color32::from_rgb(255, 190, 80)).strong());
+                                }
+                                _ => {}
+                            }
+                            ui.label(format!("в эфире {}", fmt_clock(self.listen_elapsed())));
+                        });
+                    }
+                    match &self.now {
+                        Some(m) if self.playing_selected() => {
+                            ui.label(bold_text(&m.title, 24.0));
+                            ui.label(egui::RichText::new(m.artist.as_str()).size(18.0));
+                        }
+                        _ => {
+                            ui.label("Нажмите «Играть»");
+                        }
+                    }
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        let play_label = match self.state {
+                            PlayState::Playing if self.playing_selected() => "❚❚ Пауза",
+                            PlayState::Loading => "Подключение…",
+                            _ => "▶ Играть",
+                        };
+                        let btn = egui::Button::new(egui::RichText::new(play_label).font(egui::FontId::new(18.0, egui::FontFamily::Name("noto-bold".into()))))
+                            .min_size(egui::vec2(160.0, 48.0));
+                        if ui.add(btn).clicked() && self.state != PlayState::Loading {
+                            self.toggle_pause();
+                        }
+                        if ui.button("■ Стоп").min_size(egui::vec2(100.0, 48.0)).clicked() {
+                            self.stop_player();
+                            self.status = "Остановлено".to_string();
+                        }
+                        let is_fav = self.favorites.contains(&slug);
+                        let fav_col = if is_fav {
+                            egui::Color32::from_rgb(250, 140, 30)
+                        } else {
+                            egui::Color32::from_rgb(160, 168, 178)
+                        };
+                        if ui.button(egui::RichText::new("♥").color(fav_col).size(24.0)).min_size(egui::vec2(56.0, 48.0)).clicked() {
+                            self.toggle_favorite(&slug);
+                        }
+                    });
+                    ui.add_space(8.0);
+                    let vol_resp = ui.add(
+                        egui::Slider::new(&mut self.settings.volume, 0.0..=1.0)
+                            .text(format!("Громкость {}%", (self.settings.volume * 100.0).round() as u32))
+                            .custom_width(280.0),
+                    );
+                    if vol_resp.changed() {
+                        save_settings(&self.settings);
+                    }
+                    if let Some(p) = &self.player {
+                        p.sink.set_volume(self.settings.volume);
+                    }
+                    ui.add_space(10.0);
+                    ui.small("Esc — назад к списку • закрытие окна прячет приложение в трей, музыка играет в фоне");
+                    if let Some(e) = &self.error {
+                        ui.label(egui::RichText::new(e.as_str()).color(egui::Color32::LIGHT_RED));
+                    }
+                });
+            });
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.expanded = false;
+        }
+    }
+
+    fn settings_ui(&mut self, ui: &mut egui::Ui) {
+        ui.label(bold_text("Настройки", 24.0));
+        ui.add_space(10.0);
+        egui::Frame::new()
+            .fill(egui::Color32::from_rgb(23, 28, 35))
+            .inner_margin(egui::Margin::same(16))
+            .show(ui, |ui| {
+                ui.label(bold_text("Воспроизведение", 17.0));
+                ui.label("Качество потока:");
+                ui.horizontal(|ui| {
+                    for (val, label) in [
+                        ("auto", "Авто (лучшее)"),
+                        ("high", "Высокое · 112k"),
+                        ("mid", "Среднее · 64k"),
+                        ("low", "Низкое · 32k"),
+                    ] {
+                        if ui
+                            .selectable_value(&mut self.settings.quality, val.to_string(), label)
+                            .changed()
+                        {
+                            save_settings(&self.settings);
+                        }
+                    }
+                });
+                ui.label("Применяется со следующего запуска станции.");
+                ui.add_space(6.0);
+                let vol_resp = ui.add(
+                    egui::Slider::new(&mut self.settings.volume, 0.0..=1.0)
+                        .text(format!("Громкость {}%", (self.settings.volume * 100.0).round() as u32))
+                        .custom_width(260.0),
+                );
+                if vol_resp.changed() {
+                    save_settings(&self.settings);
+                }
+                if ui
+                    .checkbox(&mut self.settings.autostart, "Запускать последнюю станцию при старте")
+                    .changed()
+                {
+                    save_settings(&self.settings);
+                }
+            });
+        ui.add_space(10.0);
+        egui::Frame::new()
+            .fill(egui::Color32::from_rgb(23, 28, 35))
+            .inner_margin(egui::Margin::same(16))
+            .show(ui, |ui| {
+                ui.label(bold_text("Каталог станций", 17.0));
+                if self.catalog_loading {
+                    let frac = if self.catalog_regions_total > 0 {
+                        self.catalog_regions_done as f32 / self.catalog_regions_total as f32
+                    } else {
+                        0.0
+                    };
+                    ui.add(egui::ProgressBar::new(frac).text(format!(
+                        "Загрузка по регионам: {}/{}",
+                        self.catalog_regions_done, self.catalog_regions_total
+                    )));
+                } else {
+                    ui.label(format!("В каталоге станций: {}", self.catalog.len()));
+                }
+                if ui.button("Обновить каталог (все регионы)").clicked() {
+                    self.spawn_catalog_refresh();
+                }
+                ui.label("Каталог хранится локально и обновляется не чаще раза в сутки автоматически.");
+            });
+        ui.add_space(10.0);
+        egui::Frame::new()
+            .fill(egui::Color32::from_rgb(23, 28, 35))
+            .inner_margin(egui::Margin::same(16))
+            .show(ui, |ui| {
+                ui.label(bold_text("Приложение", 17.0));
+                ui.label("YamRadio 0.3.0 — Яндекс Радио (radio.yandex.ru) на Rust/egui.");
+                ui.label("Работает без входа в аккаунт и без подписки.");
+                ui.label("Сворачивание в трей: даблклик по иконке возвращает окно, выход — пункт «Выход» в меню трея.");
+                ui.label("Репозиторий: https://github.com/javidik/yandex-radio-rust");
+                if ui.button("Проверить API").clicked() {
+                    let tx = self.tx.clone();
+                    let client = self.client.clone();
+                    std::thread::spawn(move || {
+                        let msg = match http_text(&client, &format!("{API_BASE}/v1/genres")) {
+                            Ok(_) => "API доступен: список жанров получен.".to_string(),
+                            Err(e) => format!("API недоступен: {e}"),
+                        };
+                        let _ = tx.send(Msg::Status(msg));
+                    });
+                }
+                ui.label(self.status.as_str());
+                if let Some(e) = &self.error {
+                    ui.label(egui::RichText::new(e.as_str()).color(egui::Color32::LIGHT_RED));
+                }
+            });
+    }
 }
 
 impl eframe::App for App {
@@ -1249,6 +2145,15 @@ impl eframe::App for App {
         while let Ok(msg) = self.rx.try_recv() {
             self.handle_msg(ctx, msg);
         }
+
+        if self.autostart_pending && !self.catalog.is_empty() {
+            self.autostart_pending = false;
+            let target = self.settings.last_stream.clone();
+            if self.catalog.iter().any(|e| e.slug == target) {
+                self.select_entry(&target, true);
+            }
+        }
+
         // События трея: клик/даблклик показывает окно, меню управляет плеером.
         if self.tray.is_some() {
             if let Ok(ev) = TrayIconEvent::receiver().try_recv() {
@@ -1289,6 +2194,7 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
+
         self.poll_meta(false);
 
         // Автопереподключение, если поток оборвался.
@@ -1305,156 +2211,274 @@ impl eframe::App for App {
             }
         }
 
-        let regions_snapshot = self.regions.clone();
-        let mut new_region: Option<String> = None;
-        egui::TopBottomPanel::top("top").show(ctx, |ui| {
+        if self.expanded {
+            self.render_expanded(ctx);
+            self.update_tray_texts();
+            ctx.request_repaint_after(Duration::from_millis(300));
+            return;
+        }
+
+        // Верхняя панель: бренд, вкладки, регион, развёрнутый вид.
+        egui::TopBottomPanel::top("topbar").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.heading("Яндекс Радио");
-                let current = self.region_name();
-                egui::ComboBox::from_label("Регион")
-                    .selected_text(current)
-                    .show_ui(ui, |ui| {
-                        let mut tmp = self.region_slug.clone();
+                egui::Frame::new()
+                    .fill(egui::Color32::from_rgb(250, 140, 30))
+                    .inner_margin(egui::Margin::same(7))
+                    .show(ui, |ui| {
+                        ui.label(egui::RichText::new("♪").color(egui::Color32::WHITE).strong());
+                    });
+                ui.label(bold_text("Яндекс Радио", 20.0));
+                ui.separator();
+                ui.selectable_value(&mut self.tab, Tab::Radio, "Радио");
+                ui.selectable_value(&mut self.tab, Tab::Favorites, "Избранное");
+                ui.selectable_value(&mut self.tab, Tab::Settings, "Настройки");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let region_btn = if self.regions_open {
+                        format!("Регион: {} ▴", self.region_name_for(&self.region_filter.clone()))
+                    } else {
+                        format!("Регион: {} ▾", self.region_name_for(&self.region_filter.clone()))
+                    };
+                    if ui.button(region_btn).clicked() {
+                        self.regions_open = !self.regions_open;
+                    }
+                    if self.selected.is_some() && ui.button("Во весь экран").clicked() {
+                        self.expanded = true;
+                    }
+                });
+            });
+        });
+
+        // Сворачивающаяся панель регионов.
+        if self.regions_open && self.tab != Tab::Settings {
+            let regions_snapshot = self.regions.clone();
+            let mut chosen_region: Option<String> = None;
+            egui::TopBottomPanel::top("regions").show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.region_search)
+                            .hint_text("Поиск региона")
+                            .desired_width(200.0),
+                    );
+                    if self.catalog_loading {
+                        let frac = if self.catalog_regions_total > 0 {
+                            self.catalog_regions_done as f32 / self.catalog_regions_total as f32
+                        } else {
+                            0.0
+                        };
+                        ui.add(egui::ProgressBar::new(frac).text(format!(
+                            "Каталог: {}/{} регионов",
+                            self.catalog_regions_done, self.catalog_regions_total
+                        )));
+                    } else {
+                        ui.label(format!("В каталоге: {} станций", self.catalog.len()));
+                    }
+                });
+                let needle = self.region_search.to_lowercase();
+                egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .selectable_label(self.region_filter == "all", "Все регионы")
+                            .clicked()
+                        {
+                            chosen_region = Some("all".to_string());
+                        }
                         for (slug, name) in &regions_snapshot {
-                            if ui.selectable_value(&mut tmp, slug.clone(), name.as_str()).changed()
-                                && tmp != self.region_slug
+                            if !needle.is_empty() && !name.to_lowercase().contains(&needle) {
+                                continue;
+                            }
+                            if ui
+                                .selectable_label(self.region_filter == *slug, name.as_str())
+                                .clicked()
                             {
-                                new_region = Some(tmp.clone());
+                                chosen_region = Some(slug.clone());
                             }
                         }
                     });
-                ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Поиск станции").desired_width(220.0));
+                });
             });
-        });
-        if let Some(region) = new_region {
-            self.region_slug = region;
-            self.stop_player();
-            self.selected_station = None;
-            self.stations.clear();
-            self.streams.clear();
-            self.status = "Загрузка списка станций…".to_string();
-            self.spawn_stations();
+            if let Some(slug) = chosen_region {
+                self.region_filter = slug;
+            }
         }
 
-        egui::SidePanel::left("stations").default_width(230.0).show(ctx, |ui| {
-            ui.heading("Станции");
-            ui.separator();
-            if self.stations.is_empty() {
-                ui.label("Загрузка…");
-            }
-            let needle = self.search.to_lowercase();
-            let filtered: Vec<usize> = self
-                .stations
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| needle.is_empty() || s.name.to_lowercase().contains(&needle))
-                .map(|(i, _)| i)
-                .collect();
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                for i in filtered {
-                    let sel = self.selected_station == Some(i);
-                    let key = format!("logo:{}", self.stations[i].slug);
-                    if !self.textures.contains_key(&key) {
-                        let url = self.stations[i].logo_url.clone();
-                        self.spawn_logo(key.clone(), url);
+        if self.tab == Tab::Settings {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    self.settings_ui(ui);
+                });
+            });
+            self.update_tray_texts();
+            ctx.request_repaint_after(Duration::from_millis(300));
+            return;
+        }
+
+        let filtered = self.filtered_indices();
+        let filtered_len = filtered.len();
+        egui::SidePanel::left("sidebar").default_width(300.0).show(ctx, |ui| {
+            ui.label(bold_text(if self.tab == Tab::Favorites { "Избранное" } else { "Станции" }, 17.0));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.search)
+                    .hint_text("Поиск: станция или город…")
+                    .desired_width(f32::INFINITY),
+            );
+            // Жанры — горизонтальные чипсы.
+            let genres_snapshot = self.genres_list.clone();
+            ui.horizontal_wrapped(|ui| {
+                if ui.selectable_label(self.genre_filter.is_empty(), "Все жанры").clicked() {
+                    self.genre_filter.clear();
+                }
+                for (slug, name) in &genres_snapshot {
+                    if ui
+                        .selectable_label(self.genre_filter == *slug, name.as_str())
+                        .clicked()
+                    {
+                        self.genre_filter = slug.clone();
                     }
-                    ui.horizontal(|ui| {
-                        self.tex_image(ui, &key, 28.0);
-                        if ui.selectable_label(sel, self.stations[i].name.as_str()).clicked() {
-                            self.select_station(i);
-                        }
-                    });
                 }
             });
+            if self.catalog_loading {
+                let frac = if self.catalog_regions_total > 0 {
+                    self.catalog_regions_done as f32 / self.catalog_regions_total as f32
+                } else {
+                    0.0
+                };
+                ui.add(egui::ProgressBar::new(frac).text(format!(
+                    "Загрузка каталога: {}/{} регионов…",
+                    self.catalog_regions_done, self.catalog_regions_total
+                )));
+            } else {
+                ui.label(format!("Показано: {filtered_len} • всего: {}", self.catalog.len()));
+            }
+            ui.separator();
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show_rows(ui, 52.0, filtered_len, |ui, range| {
+                    for vi in range {
+                        let Some(&idx) = filtered.get(vi) else {
+                            continue;
+                        };
+                        let entry = self.catalog[idx].clone();
+                        let sel = self.selected.as_deref() == Some(entry.slug.as_str());
+                        let row_fill = if sel {
+                            egui::Color32::from_rgb(66, 44, 20)
+                        } else {
+                            egui::Color32::TRANSPARENT
+                        };
+                        let mut fav_clicked = false;
+                        let mut row_clicked = false;
+                        egui::Frame::new()
+                            .fill(row_fill)
+                            .inner_margin(egui::Margin::symmetric(8, 6))
+                            .show(ui, |ui| {
+                                let resp = ui.horizontal(|ui| {
+                                    let key = format!("logo:{}", entry.slug);
+                                    if !self.textures.contains_key(&key) {
+                                        self.spawn_logo(key.clone(), entry.logo.clone());
+                                    }
+                                    self.tex_image(ui, &key, 40.0);
+                                    ui.vertical(|ui| {
+                                        ui.label(bold_text(&entry.name, 15.0));
+                                        let mut sub = entry.compact_name.clone();
+                                        if !entry.frequency.is_empty() {
+                                            sub.push_str(&format!(" • {} FM", entry.frequency));
+                                        }
+                                        ui.label(
+                                            egui::RichText::new(sub)
+                                                .small()
+                                                .color(egui::Color32::from_rgb(150, 158, 168)),
+                                        );
+                                    });
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        let is_fav = self.favorites.contains(&entry.slug);
+                                        let col = if is_fav {
+                                            egui::Color32::from_rgb(250, 140, 30)
+                                        } else {
+                                            egui::Color32::from_rgb(110, 118, 128)
+                                        };
+                                        if ui.button(egui::RichText::new("♥").color(col).size(17.0)).clicked() {
+                                            fav_clicked = true;
+                                        }
+                                    });
+                                });
+                                row_clicked = resp.response.clicked();
+                            });
+                        if fav_clicked {
+                            self.toggle_favorite(&entry.slug);
+                        } else if row_clicked {
+                            let slug = entry.slug.clone();
+                            self.select_entry(&slug, true);
+                        }
+                        let _ = sel;
+                    }
+                });
         });
 
         egui::TopBottomPanel::bottom("footer").show(ctx, |ui| {
-            ui.small("radio.yandex.ru • публичное API без авторизации • неофициальный клиент на Rust/egui");
+            ui.small(format!(
+                "Станций в каталоге: {} • radio.yandex.ru • без подписки и входа • неофициальный клиент",
+                self.catalog.len()
+            ));
         });
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            let Some(si) = self.selected_station else {
-                ui.label("Выберите станцию слева.");
-                return;
-            };
-            let station = self.stations[si].clone();
-            ui.horizontal(|ui| {
-                self.tex_image(ui, &format!("logobig:{}", station.slug), 120.0);
-                ui.vertical(|ui| {
-                    ui.heading(station.name.as_str());
-                    if self.streams.is_empty() {
-                        ui.label("Загрузка потоков (регионов)…");
+            match self.tab {
+                Tab::Favorites => {
+                    ui.label(bold_text("Избранное", 22.0));
+                    let favs: Vec<CatalogEntry> = self
+                        .catalog
+                        .iter()
+                        .filter(|e| self.favorites.contains(&e.slug))
+                        .cloned()
+                        .collect();
+                    if favs.is_empty() {
+                        ui.label("Пока пусто — нажмите ♥ у станции в списке слева.");
+                        return;
                     }
-                });
-            });
-            if !self.streams.is_empty() {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Регион вещания:");
-                    let streams_snapshot: Vec<StreamItem> = self.streams.clone();
-                    let mut clicked_stream: Option<usize> = None;
-                    for (i, s) in streams_snapshot.iter().enumerate() {
-                        let sel = self.selected_stream == Some(i);
-                        let label = if s.compact_name.is_empty() { s.name.clone() } else { s.compact_name.clone() };
-                        if ui.selectable_label(sel, label).clicked() {
-                            clicked_stream = Some(i);
-                        }
-                    }
-                    if let Some(i) = clicked_stream {
-                        self.selected_stream = Some(i);
-                        if self.player.is_some() || self.state == PlayState::Loading {
-                            self.start_playback();
-                        }
-                    }
-                });
-            }
-
-            ui.add_space(10.0);
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    match &self.now {
-                        Some(m) => {
-                            self.tex_image(ui, &format!("meta:{}", m.track_id), 96.0);
-                            ui.vertical(|ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new("● LIVE").color(egui::Color32::RED).strong());
-                                    ui.label(format!("в эфире {}", fmt_clock(self.listen_elapsed())));
-                                });
-                                ui.label("Сейчас играет:");
-                                ui.heading(m.title.as_str());
-                                ui.label(m.artist.as_str());
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        for chunk in favs.chunks(3) {
+                            ui.horizontal(|ui| {
+                                for entry in chunk {
+                                    let slug = entry.slug.clone();
+                                    egui::Frame::new()
+                                        .fill(egui::Color32::from_rgb(23, 28, 35))
+                                        .inner_margin(egui::Margin::same(10))
+                                        .show(ui, |ui| {
+                                            ui.set_width(180.0);
+                                            ui.vertical_centered(|ui| {
+                                                let key = format!("logo:{}", slug);
+                                                if !self.textures.contains_key(&key) {
+                                                    self.spawn_logo(key.clone(), entry.logo.clone());
+                                                }
+                                                self.tex_image(ui, &key, 72.0);
+                                                ui.label(bold_text(&entry.name, 15.0));
+                                                ui.label(
+                                                    egui::RichText::new(entry.compact_name.as_str())
+                                                        .small()
+                                                        .color(egui::Color32::from_rgb(160, 168, 178)),
+                                                );
+                                                ui.horizontal(|ui| {
+                                                    if ui.button("▶ Играть").clicked() {
+                                                        self.select_entry(&slug, true);
+                                                    }
+                                                    if ui.button("⛶ Экран").clicked() {
+                                                        self.select_entry(&slug, false);
+                                                        self.expanded = true;
+                                                    }
+                                                    if ui.button("♥").clicked() {
+                                                        self.toggle_favorite(&slug);
+                                                    }
+                                                });
+                                            });
+                                        });
+                                }
                             });
+                            ui.add_space(8.0);
                         }
-                        None => {
-                            ui.label("♪");
-                            ui.label("Нажмите «Играть» — здесь появится текущий трек.");
-                        }
-                    }
-                });
-            });
-
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                let play_label = match self.state {
-                    PlayState::Playing => "❚❚ Пауза",
-                    PlayState::Loading => "Подключение…",
-                    _ => "▶ Играть",
-                };
-                if ui.button(play_label).clicked() && self.state != PlayState::Loading {
-                    self.toggle_pause();
+                    });
                 }
-                if ui.button("■ Стоп").clicked() {
-                    self.stop_player();
-                    self.status = "Остановлено".to_string();
+                _ => {
+                    self.hero_ui(ui);
                 }
-                ui.add(egui::Slider::new(&mut self.volume, 0.0..=1.0).text("Громкость"));
-                if let Some(p) = &self.player {
-                    p.sink.set_volume(self.volume);
-                }
-            });
-            if let Some(e) = &self.error {
-                ui.label(egui::RichText::new(e).color(egui::Color32::LIGHT_RED));
-            } else if self.state == PlayState::Loading || self.state == PlayState::Playing || self.state == PlayState::Paused {
-                ui.label(self.status.as_str());
             }
         });
 
@@ -1472,7 +2496,7 @@ fn cli_check() -> i32 {
         }
     };
     match fetch_stations(&client, DEFAULT_REGION) {
-        Ok(stations) => println!("станций: {}", stations.len()),
+        Ok(stations) => println!("станций (федеральный список): {}", stations.len()),
         Err(e) => {
             eprintln!("ошибка списка станций: {e}");
             return 1;
@@ -1520,8 +2544,8 @@ fn main() {
     }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([780.0, 540.0])
-            .with_min_inner_size([600.0, 440.0])
+            .with_inner_size([1180.0, 720.0])
+            .with_min_inner_size([760.0, 480.0])
             .with_title("Яндекс Радио"),
         ..Default::default()
     };
@@ -1532,6 +2556,69 @@ fn main() {
     ) {
         eprintln!("ошибка GUI: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests_v3 {
+    use super::*;
+
+    fn entry(slug: &str, region: &str) -> CatalogEntry {
+        CatalogEntry {
+            slug: slug.to_string(),
+            station_slug: "brand".to_string(),
+            station_name: "Brand".to_string(),
+            short_slug: "russia".to_string(),
+            name: "Brand".to_string(),
+            compact_name: "City".to_string(),
+            logo: "https://x/200x200".to_string(),
+            theme_color: "#FF0000".to_string(),
+            frequency: String::new(),
+            region_slug: region.to_string(),
+            region_name: region.to_string(),
+            genres: vec!["pop".to_string()],
+            listeners: 0,
+        }
+    }
+
+    #[test]
+    fn dedup_prefers_russia() {
+        let out = dedup_catalog(vec![entry("a-russia", "moscow"), entry("a-russia", "russia"), entry("b-x", "moscow")]);
+        assert_eq!(out.len(), 2);
+        let a = out.iter().find(|e| e.slug == "a-russia").unwrap();
+        assert_eq!(a.region_slug, "russia");
+    }
+
+    #[test]
+    fn quality_pick() {
+        let vs = vec![
+            Variant { bandwidth: 116400, codecs: "mp4a.40.2".into(), url: "hi".into() },
+            Variant { bandwidth: 68400, codecs: "mp4a.40.5".into(), url: "mid".into() },
+            Variant { bandwidth: 36400, codecs: "mp4a.40.29".into(), url: "low".into() },
+        ];
+        assert_eq!(pick_variant_quality(&vs, "high").unwrap().url, "hi");
+        assert_eq!(pick_variant_quality(&vs, "mid").unwrap().url, "mid");
+        assert_eq!(pick_variant_quality(&vs, "low").unwrap().url, "low");
+        assert_eq!(pick_variant_quality(&vs, "auto").unwrap().url, "hi");
+    }
+
+    #[test]
+    fn settings_roundtrip() {
+        let mut s = Settings::default();
+        s.volume = 0.42;
+        s.quality = "mid".into();
+        s.favorites = vec!["a-russia".into()];
+        let text = serde_json::to_string(&s).unwrap();
+        let back: Settings = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.volume, 0.42);
+        assert_eq!(back.quality, "mid");
+        assert_eq!(back.favorites, vec!["a-russia".to_string()]);
+    }
+
+    #[test]
+    fn pct_encode_path() {
+        assert_eq!(pct_encode("kasimov-ryazanskaya oblast'"), "kasimov-ryazanskaya%20oblast%27");
+        assert!(!pct_encode("аbatskij").contains('а'));
     }
 }
 
