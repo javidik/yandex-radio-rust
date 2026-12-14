@@ -1,1116 +1,1450 @@
-//! yam-radio — «Моя волна» / радио Яндекс Музыки на Rust для Windows.
+//! YamRadio — графический плеер Яндекс Радио (radio.yandex.ru) на Rust.
 //!
-//! Работает только по входу в аккаунт: вход по коду устройства
-//! (ya.ru/device), без анонимного режима. Радио — через rotor-сессии
-//! (`/rotor/session/new|tracks|feedback`), как в референсном
-//! Rust-клиенте SpolzerMod/yamusic-rs. Прямая MP3-ссылка собирается
-//! из download-info с md5-подписью, звук — rodio/symphonia.
+//! Новый сервис «Радио» — агрегатор живых FM-станций. Работает без
+//! авторизации и без подписки: список станций, ссылки на HLS-потоки и
+//! метаданные текущего трека отдаёт публичный API
+//! `radio.api.music.yandex.ru/radio/v1/*`. Поток — HLS (MPEG-TS/AAC):
+//! сегменты разбирает собственный TS-демультиплексор в ADTS, декодирует
+//! symphonia (AAC), играет rodio. Графика — egui/eframe (glow).
 
-use md5::{Digest as Md5Digest, Md5};
-use reqwest::blocking::{Client, RequestBuilder};
-use reqwest::Method;
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use sha2::{Digest as Sha256Digest, Sha256};
-use std::collections::{HashSet, VecDeque};
-use std::io::{self, BufRead, Cursor};
-use std::path::PathBuf;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-const API_BASE: &str = "https://api.music.yandex.net";
-const OAUTH_BASE: &str = "https://oauth.yandex.ru";
-// Публичные креды официального Android-приложения Яндекс Музыки
-// (те же, что в открытых библиотеках yandex-music-api / yamusic-rs).
-const OAUTH_CLIENT_ID: &str = "23cabbbdc6cd418abb4b39c32c41195d";
-const OAUTH_CLIENT_SECRET: &str = "53bc75238f0c4d08a118e51fe9203300";
-const SCOPE: &str = "music:content music:read music:write";
-const MP3_SALT: &str = "XGRlBW9FXlekgbPrRHuSiA";
-const ANDROID_CLIENT: &str = "YandexMusicAndroid/24023621";
-const DESKTOP_CLIENT: &str = "YandexMusicDesktopAppWindows/5.126.1";
-const WAVE_SEED: &str = "user:onyourwave";
-const WAVE_FROM: &str = "desktop-wave_landing_screen-my_wave-radio-default";
-const DEDUP_WINDOW: usize = 100;
+use eframe::egui;
+use reqwest::blocking::Client;
+use serde_json::Value;
+use std::collections::{HashMap, VecDeque};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use symphonia::core::audio::SampleBuffer;
+use symphonia::core::codecs::{CodecParameters, Decoder, DecoderOptions};
+use symphonia::core::formats::{FormatOptions, FormatReader};
+use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions};
+use symphonia::default::codecs::AacDecoder;
+use symphonia::default::formats::AdtsReader;
+
+const API_BASE: &str = "https://radio.api.music.yandex.ru/radio";
+const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36";
+const DEFAULT_REGION: &str = "russia";
+const BUFFER_CAP: usize = 6 * 1024 * 1024;
 
 type Res<T> = Result<T, String>;
 
-fn now_unix() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-fn md5_hex(data: &[u8]) -> String {
-    Md5::digest(data).iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn sha256_hex(data: &[u8]) -> String {
-    Sha256::digest(data)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
-
-/// Календарная дата из числа дней после 1970-01-01 (алгоритм civil_from_days).
-fn civil_from_days(z_in: i64) -> (i64, u32, u32) {
-    let z = z_in + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (if m <= 2 { y + 1 } else { y }, m, d)
-}
-
-/// ISO 8601 в UTC с миллисекундами, как `new Date().toISOString()`.
-fn iso_now() -> String {
-    let d = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    let secs = d.as_secs() as i64;
-    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
-    let (y, m, day) = civil_from_days(days);
-    format!(
-        "{y:04}-{m:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
-        rem / 3600,
-        rem % 3600 / 60,
-        rem % 60,
-        d.subsec_millis()
-    )
-}
-
-fn config_dir() -> PathBuf {
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        if !appdata.is_empty() {
-            return PathBuf::from(appdata).join("yam-radio");
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() {
-            return PathBuf::from(home).join(".config").join("yam-radio");
-        }
-    }
-    PathBuf::from(".yam-radio")
-}
-
-/// Постоянный id устройства (32 hex): Яндекс показывает его в списке устройств аккаунта.
-fn device_id() -> String {
-    let path = config_dir().join("device");
-    if let Ok(id) = std::fs::read_to_string(&path) {
-        let id = id.trim().to_string();
-        if id.len() == 32 && id.chars().all(|c| c.is_ascii_hexdigit()) {
-            return id;
-        }
-    }
-    let seed = format!(
-        "{:?}{}{}",
-        SystemTime::now(),
-        std::process::id(),
-        config_dir().display()
-    );
-    let id = md5_hex(seed.as_bytes());
-    let _ = std::fs::create_dir_all(config_dir());
-    let _ = std::fs::write(&path, &id);
-    id
-}
-
-/// Заголовок `X-Yandex-Music-Device` в формате десктопного клиента.
-fn device_header() -> String {
-    let id = device_id();
-    let uuid = format!(
-        "{}-{}-{}-{}-{}",
-        &id[..8],
-        &id[8..12],
-        &id[12..16],
-        &id[16..20],
-        &id[20..32]
-    );
-    let device = sha256_hex(id.as_bytes());
-    format!("manufacturer=; model=; uuid={uuid}; os=win32; os_version=; device_id={device}; clid=0")
-}
-
-/// Токен уходит только по https и только на хосты Яндекса.
-fn token_allowed(url: &str) -> bool {
-    let Ok(u) = reqwest::Url::parse(url) else {
-        return false;
-    };
-    if u.scheme() != "https" {
-        return false;
-    }
-    let Some(host) = u.host_str() else {
-        return false;
-    };
-    ["yandex.net", "yandex.ru"]
-        .iter()
-        .any(|d| host == *d || host.ends_with(&format!(".{d}")))
-}
-
-// ---------- вход в аккаунт (device flow) ----------
-
-#[derive(Serialize, Deserialize)]
-struct TokenFile {
-    access_token: String,
-    refresh_token: Option<String>,
-    expires_at: u64,
-}
-
-fn token_path() -> PathBuf {
-    config_dir().join("token.json")
-}
-
-fn load_token_file() -> Option<TokenFile> {
-    let text = std::fs::read_to_string(token_path()).ok()?;
-    let tf: TokenFile = serde_json::from_str(&text).ok()?;
-    if tf.access_token.is_empty() {
-        None
-    } else {
-        Some(tf)
-    }
-}
-
-fn save_token_file(tf: &TokenFile) {
-    let _ = std::fs::create_dir_all(config_dir());
-    if let Ok(text) = serde_json::to_string_pretty(tf) {
-        let _ = std::fs::write(token_path(), text);
-    }
-}
-
-fn oauth_client() -> Res<Client> {
+fn http_client() -> Res<Client> {
     Client::builder()
-        .timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(15))
         .connect_timeout(Duration::from_secs(10))
+        .user_agent(UA)
         .build()
-        .map_err(|e| format!("http client: {e}"))
-}
-
-fn post_form(http: &Client, url: &str, params: &[(&str, &str)]) -> Res<Value> {
-    let resp = http
-        .post(url)
-        .form(params)
-        .send()
-        .map_err(|e| format!("сеть: {e}"))?;
-    let text = resp.text().map_err(|e| format!("сеть: {e}"))?;
-    serde_json::from_str(&text)
-        .map_err(|_| format!("ответ OAuth: {}", text.chars().take(200).collect::<String>()))
-}
-
-fn token_from_value(v: &Value, old_refresh: Option<String>) -> Option<TokenFile> {
-    let access = v.get("access_token")?.as_str()?.to_string();
-    Some(TokenFile {
-        access_token: access,
-        refresh_token: v
-            .get("refresh_token")
-            .and_then(|x| x.as_str())
-            .map(String::from)
-            .or(old_refresh),
-        expires_at: now_unix() + v.get("expires_in").and_then(|x| x.as_u64()).unwrap_or(0),
-    })
-}
-
-fn refresh_token(http: &Client, refresh: &str) -> Res<TokenFile> {
-    let v = post_form(
-        http,
-        &format!("{OAUTH_BASE}/token"),
-        &[
-            ("grant_type", "refresh_token"),
-            ("refresh_token", refresh),
-            ("client_id", OAUTH_CLIENT_ID),
-            ("client_secret", OAUTH_CLIENT_SECRET),
-        ],
-    )?;
-    token_from_value(&v, Some(refresh.to_string())).ok_or_else(|| {
-        v.get("error_description")
-            .and_then(|x| x.as_str())
-            .unwrap_or("не удалось продлить вход")
-            .to_string()
-    })
-}
-
-fn device_flow(http: &Client) -> Res<String> {
-    let id = device_id();
-    let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into());
-    let name = format!("yam-radio ({host})");
-    let v = post_form(
-        http,
-        &format!("{OAUTH_BASE}/device/code"),
-        &[
-            ("client_id", OAUTH_CLIENT_ID),
-            ("device_id", &id),
-            ("device_name", &name),
-            ("scope", SCOPE),
-        ],
-    )?;
-    let device_code = v
-        .get("device_code")
-        .and_then(|x| x.as_str())
-        .ok_or_else(|| {
-            v.get("error_description")
-                .and_then(|x| x.as_str())
-                .unwrap_or("Яндекс не выдал код входа")
-                .to_string()
-        })?
-        .to_string();
-    let user_code = v
-        .get("user_code")
-        .and_then(|x| x.as_str())
-        .unwrap_or_default()
-        .to_string();
-    let mut interval = v.get("interval").and_then(|x| x.as_u64()).unwrap_or(5).max(1);
-    let expires_in = v.get("expires_in").and_then(|x| x.as_u64()).unwrap_or(300);
-
-    println!("\n=== Вход в аккаунт Яндекс Музыки ===");
-    println!("Откройте https://ya.ru/device и введите код: {user_code}");
-    println!("Жду подтверждения...");
-    let deadline = Instant::now() + Duration::from_secs(expires_in);
-    loop {
-        let v = post_form(
-            http,
-            &format!("{OAUTH_BASE}/token"),
-            &[
-                ("grant_type", "device_code"),
-                ("code", &device_code),
-                ("client_id", OAUTH_CLIENT_ID),
-                ("client_secret", OAUTH_CLIENT_SECRET),
-            ],
-        )
-        .unwrap_or_else(|_| json!({}));
-        if let Some(tf) = token_from_value(&v, None) {
-            let access = tf.access_token.clone();
-            save_token_file(&tf);
-            return Ok(access);
-        }
-        match v.get("error").and_then(|x| x.as_str()) {
-            Some("authorization_pending") | None => {}
-            Some("slow_down") => interval += 5,
-            Some(_) => {
-                return Err(v
-                    .get("error_description")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("вход не удался")
-                    .to_string())
-            }
-        }
-        if Instant::now() >= deadline {
-            return Err("таймаут ожидания подтверждения входа".into());
-        }
-        std::thread::sleep(Duration::from_secs(interval));
-    }
-}
-
-/// Вход только по аккаунту: сохранённый токен → refresh → device flow.
-/// Гостевого/анонимного режима нет.
-fn obtain_token(http: &Client, override_token: Option<String>) -> Res<String> {
-    if let Some(t) = override_token {
-        if !t.trim().is_empty() {
-            return Ok(t.trim().to_string());
-        }
-    }
-    if let Some(tf) = load_token_file() {
-        if tf.expires_at > now_unix() + 120 {
-            return Ok(tf.access_token);
-        }
-        if let Some(refresh) = tf.refresh_token.clone() {
-            match refresh_token(http, &refresh) {
-                Ok(fresh) => {
-                    let access = fresh.access_token.clone();
-                    save_token_file(&fresh);
-                    return Ok(access);
-                }
-                Err(e) => eprintln!("Не удалось продлить вход ({e}), запускаю вход заново..."),
-            }
-        }
-    }
-    device_flow(http)
-}
-
-// ---------- API ----------
-
-fn id_str(v: Option<&Value>) -> Option<String> {
-    match v {
-        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
-        Some(Value::Number(n)) => Some(n.to_string()),
-        _ => None,
-    }
+        .map_err(|e| format!("http: {e}"))
 }
 
 fn str_of(v: &Value, key: &str) -> String {
     v.get(key).and_then(|x| x.as_str()).unwrap_or_default().to_string()
 }
 
-fn short(s: &str) -> String {
-    s.chars().take(200).collect()
-}
-
-struct Api {
-    http: Client,
-    token: String,
-}
-
-struct TrackFull {
-    full_id: String,
-    title: String,
-    artists: String,
-    duration_ms: u64,
-}
-
-impl TrackFull {
-    fn duration_sec(&self) -> f64 {
-        self.duration_ms as f64 / 1000.0
+/// Картинки Яндекса отдают шаблон с `%%` вместо размера (например, `200x200`).
+/// Относительные адреса вида `avatars.yandex.net/...` — дополняем до https.
+fn sized_image(raw: &str, size: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
     }
-}
-
-struct Batch {
-    session_id: String,
-    batch_id: String,
-    tracks: Vec<TrackFull>,
-}
-
-fn parse_track(v: &Value) -> Option<TrackFull> {
-    let id = id_str(v.get("id"))?;
-    let title = v.get("title")?.as_str()?.to_string();
-    let album = v
-        .get("albums")
-        .and_then(|a| a.as_array())
-        .and_then(|a| a.first());
-    let album_id = album.and_then(|a| id_str(a.get("id")));
-    let full_id = match &album_id {
-        Some(album) => format!("{id}:{album}"),
-        None => id,
-    };
-    let artists = v
-        .get("artists")
-        .and_then(|a| a.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|a| a.get("name").and_then(|n| n.as_str()))
-                .collect::<Vec<_>>()
-                .join(" / ")
-        })
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "?".to_string());
-    Some(TrackFull {
-        full_id,
-        title,
-        artists,
-        duration_ms: v
-            .get("durationMs")
-            .and_then(|d| d.as_u64().or_else(|| d.as_f64().map(|f| f as u64)))
-            .unwrap_or(0),
-    })
-}
-
-fn parse_batch(v: &Value, fallback_session: &str) -> Batch {
-    let session_id = id_str(v.get("radioSessionId")).unwrap_or_else(|| fallback_session.to_string());
-    let tracks = v
-        .get("sequence")
-        .and_then(|s| s.as_array())
-        .map(|arr| arr.iter().filter_map(|item| parse_track(item.get("track")?)).collect())
-        .unwrap_or_default();
-    Batch {
-        session_id,
-        batch_id: str_of(v, "batchId"),
-        tracks,
-    }
-}
-
-/// Тело фидбека сессии ротора: radioStarted / trackStarted / trackFinished / skip.
-fn session_event(
-    kind: &str,
-    track: Option<&str>,
-    played: Option<f64>,
-    length: Option<f64>,
-    batch_id: &str,
-    from: &str,
-) -> Value {
-    let mut event = json!({ "type": kind, "timestamp": iso_now() });
-    if kind == "radioStarted" {
-        event["from"] = json!(from);
-    }
-    if let Some(t) = track {
-        event["trackId"] = json!(t);
-    }
-    if let Some(p) = played {
-        event["totalPlayedSeconds"] = json!(p);
-    }
-    if let Some(l) = length {
-        event["trackLengthSeconds"] = json!(l);
-    }
-    let mut body = json!({ "event": event, "from": from });
-    if !batch_id.is_empty() && kind != "radioStarted" {
-        body["batchId"] = json!(batch_id);
-    }
-    body
-}
-
-fn rotor_from(station: &str) -> String {
-    if station == WAVE_SEED {
-        WAVE_FROM.to_string()
+    let s = raw.replace("%%", size);
+    if s.starts_with("http") {
+        s
     } else {
-        format!("desktop-radio-{}-default", station.replace(':', "-"))
+        format!("https://{s}")
     }
 }
 
-fn xml_tag<'a>(xml: &'a str, name: &str) -> Res<&'a str> {
-    let open = format!("<{name}>");
-    let close = format!("</{name}>");
-    let start = xml
-        .find(&open)
-        .ok_or_else(|| format!("нет <{name}> в download-info"))?
-        + open.len();
-    let end = xml[start..]
-        .find(&close)
-        .ok_or_else(|| format!("нет </{name}>"))?
-        + start;
-    Ok(&xml[start..end])
-}
-
-/// Прямая ссылка `get-mp3` из XML download-info (подпись md5 — как у оригинала).
-fn direct_mp3(xml: &str) -> Res<String> {
-    let host = xml_tag(xml, "host")?;
-    let path = xml_tag(xml, "path")?;
-    let ts = xml_tag(xml, "ts")?;
-    let sg = xml_tag(xml, "s")?;
-    let trimmed = path.strip_prefix('/').unwrap_or(path);
-    let sign = md5_hex(format!("{MP3_SALT}{trimmed}{sg}").as_bytes());
-    Ok(format!("https://{host}/get-mp3/{sign}/{ts}{path}"))
-}
-
-impl Api {
-    fn req_as(&self, method: Method, path_or_url: &str, client_hdr: &str) -> RequestBuilder {
-        let url = if path_or_url.starts_with("https://") || path_or_url.starts_with("http://") {
-            path_or_url.to_string()
-        } else {
-            format!("{API_BASE}{path_or_url}")
-        };
-        let trusted = token_allowed(&url);
-        let mut rb = self
-            .http
-            .request(method, url)
-            .header("X-Yandex-Music-Client", client_hdr);
-        if trusted && !self.token.is_empty() {
-            rb = rb.header("Authorization", format!("OAuth {}", self.token));
-        }
-        rb
+fn resolve_url(base: &str, rel: &str) -> String {
+    if rel.starts_with("http://") || rel.starts_with("https://") {
+        return rel.to_string();
     }
-
-    fn desktop_req(&self, method: Method, path: &str) -> RequestBuilder {
-        self.req_as(method, path, DESKTOP_CLIENT)
-            .header("X-Yandex-Music-Device", device_header())
-            .header("X-Yandex-Music-Without-Invocation-Info", "1")
-    }
-
-    fn send_raw(&self, rb: RequestBuilder) -> Res<Value> {
-        let resp = rb.send().map_err(|e| format!("сеть: {e}"))?;
-        let status = resp.status();
-        let text = resp.text().map_err(|e| format!("сеть: {e}"))?;
-        if !status.is_success() {
-            let msg = serde_json::from_str::<Value>(&text)
-                .ok()
-                .and_then(|v| {
-                    v.pointer("/error/message")
-                        .or_else(|| v.pointer("/error/name"))
-                        .and_then(|m| m.as_str())
-                        .map(String::from)
-                })
-                .unwrap_or_else(|| short(&text));
-            return Err(format!("HTTP {status}: {msg}"));
-        }
-        let v: Value =
-            serde_json::from_str(&text).map_err(|_| format!("HTTP {status}: {}", short(&text)))?;
-        Ok(v.get("result").cloned().unwrap_or(v))
-    }
-
-    fn get_android(&self, path: &str, query: &[(&str, &str)]) -> Res<Value> {
-        self.send_raw(self.req_as(Method::GET, path, ANDROID_CLIENT).query(query))
-    }
-
-    fn session_req(&self, path: &str, body: &Value) -> Res<Value> {
-        self.send_raw(self.desktop_req(Method::POST, path).json(body))
-    }
-
-    /// (uid, login, есть ли подписка) — проверка, что токен жив.
-    fn account(&self) -> Res<(String, String, bool)> {
-        let v = self.get_android("/account/status", &[])?;
-        let acc = v.get("account").ok_or("в ответе нет account")?;
-        let uid = id_str(acc.get("uid")).ok_or("Яндекс не узнал токен — нужно войти заново")?;
-        Ok((
-            uid,
-            str_of(acc, "login"),
-            v.pointer("/plus/hasPlus").and_then(|x| x.as_bool()).unwrap_or(false),
-        ))
-    }
-
-    /// Настройки «Моей волны» (сиды setting…), выбранные в любом клиенте.
-    fn wave_setting_seeds(&self) -> Res<Vec<String>> {
-        let v = self.get_android("/rotor/wave/last", &[])?;
-        let seeds: Vec<String> = v
-            .get("seeds")
-            .and_then(|s| s.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x.as_str().map(String::from))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        let (settings, rest): (Vec<String>, Vec<String>) = seeds
-            .into_iter()
-            .partition(|s| s.starts_with("setting"));
-        if rest == [WAVE_SEED.to_string()] {
-            Ok(settings)
-        } else {
-            Ok(Vec::new())
-        }
-    }
-
-    fn new_session(&self, station: &str, seeds: &[String]) -> Res<Batch> {
-        let mut all: Vec<String> = seeds.to_vec();
-        if station == WAVE_SEED {
-            if let Ok(extra) = self.wave_setting_seeds() {
-                for s in extra {
-                    if !all.contains(&s) {
-                        all.push(s);
-                    }
-                }
+    if let Some(stripped) = rel.strip_prefix('/') {
+        // origin + rel
+        if let Some(i) = base.find("://") {
+            if let Some(j) = base[i + 3..].find('/') {
+                return format!("{}{}", &base[..i + 3 + j], rel);
             }
         }
-        let body = json!({
-            "seeds": all,
-            "includeTracksInResponse": true,
-            "includeWaveModel": true,
-            "interactive": true,
-        });
-        let v = self.session_req("/rotor/session/new", &body)?;
-        Ok(parse_batch(&v, ""))
+        return format!("https://{stripped}");
     }
-
-    fn session_tracks(&self, session_id: &str, queue: &[String]) -> Res<Batch> {
-        let body = json!({ "queue": queue });
-        let v = self.session_req(&format!("/rotor/session/{session_id}/tracks"), &body)?;
-        Ok(parse_batch(&v, session_id))
-    }
-
-    fn session_feedback(&self, session_id: &str, body: &Value) -> Res<()> {
-        self.session_req(&format!("/rotor/session/{session_id}/feedback/"), body)
-            .map(|_| ())
-    }
-
-    fn send_event(
-        &self,
-        session_id: &str,
-        batch_id: &str,
-        station: &str,
-        kind: &str,
-        track: Option<&str>,
-        played: Option<f64>,
-        length: Option<f64>,
-    ) {
-        let from = rotor_from(station);
-        let body = session_event(kind, track, played, length, batch_id, &from);
-        if let Err(e) = self.session_feedback(session_id, &body) {
-            eprintln!("  [warn] feedback {kind}: {e}");
-        }
-    }
-
-    /// Прямая MP3-ссылка трека (full_id вида "trackId:albumId").
-    fn stream_url(&self, full_id: &str) -> Res<String> {
-        let v = self.get_android(&format!("/tracks/{full_id}/download-info"), &[])?;
-        let arr = v.as_array().ok_or("пустой download-info")?;
-        let mut best: Option<&Value> = None;
-        let mut best_rate: i64 = -1;
-        for it in arr {
-            if it.get("preview").and_then(|x| x.as_bool()) == Some(true) {
-                continue;
-            }
-            let rate = it
-                .get("bitrateInKbps")
-                .and_then(|x| x.as_i64())
-                .unwrap_or(0);
-            if rate > best_rate {
-                best_rate = rate;
-                best = Some(it);
-            }
-        }
-        let pick = best.or_else(|| arr.first()).ok_or("нет вариантов загрузки")?;
-        let info_url = pick
-            .get("downloadInfoUrl")
-            .and_then(|x| x.as_str())
-            .ok_or("нет downloadInfoUrl")?;
-        if !token_allowed(info_url) {
-            return Err("download-info: адрес не на сервере Яндекса".into());
-        }
-        let resp = self
-            .req_as(Method::GET, info_url, ANDROID_CLIENT)
-            .send()
-            .map_err(|e| format!("сеть: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("download-info HTTP {}", resp.status()));
-        }
-        let xml = resp.text().map_err(|e| format!("сеть: {e}"))?;
-        direct_mp3(&xml)
-    }
-
-    fn download_bytes(&self, url: &str) -> Res<Vec<u8>> {
-        let resp = self.http.get(url).send().map_err(|e| format!("сеть: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("HTTP {}", resp.status()));
-        }
-        resp.bytes().map(|b| b.to_vec()).map_err(|e| format!("сеть: {e}"))
-    }
-
-    fn like(&self, uid: &str, full_id: &str, like: bool) -> Res<()> {
-        let path = if like {
-            format!("/users/{uid}/likes/tracks/add-multiple")
-        } else {
-            format!("/users/{uid}/dislikes/tracks/add-multiple")
-        };
-        self.send_raw(
-            self.req_as(Method::POST, &path, ANDROID_CLIENT)
-                .form(&[("track-ids", full_id)]),
-        )
-        .map(|_| ())
-    }
-
-    fn stations_list(&self) -> Res<Vec<(String, String)>> {
-        let v = self.get_android("/rotor/stations/list", &[("language", "ru")])?;
-        let arr: Vec<Value> = if let Some(a) = v.as_array() {
-            a.clone()
-        } else if let Some(a) = v.get("stations").and_then(|x| x.as_array()) {
-            a.clone()
-        } else {
-            Vec::new()
-        };
-        let mut out = Vec::new();
-        for item in &arr {
-            let st = item.get("station").cloned().unwrap_or_else(|| item.clone());
-            let ty = st.pointer("/id/type").and_then(|x| x.as_str()).unwrap_or("");
-            let tag = st.pointer("/id/tag").and_then(|x| x.as_str()).unwrap_or("");
-            if ty.is_empty() {
-                continue;
-            }
-            let mut name = str_of(item, "customName");
-            if name.is_empty() {
-                name = str_of(item, "rupTitle");
-            }
-            if name.is_empty() {
-                name = str_of(&st, "name");
-            }
-            out.push((format!("{ty}:{tag}"), name));
-        }
-        Ok(out)
+    let no_query = base.split('?').next().unwrap_or(base);
+    match no_query.rfind('/') {
+        Some(i) => format!("{}{}", &no_query[..=i], rel),
+        None => rel.to_string(),
     }
 }
 
-// ---------- радио ----------
-
-fn fmt_clock(sec: f64) -> String {
-    let s = sec.max(0.0) as u64;
+fn fmt_clock(d: Duration) -> String {
+    let s = d.as_secs();
     format!("{:02}:{:02}", s / 60, s % 60)
 }
 
-fn seeds_of(station: &str) -> Vec<String> {
-    station.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+// ---------- API радио (без авторизации) ----------
+
+#[derive(Clone)]
+struct StationItem {
+    slug: String,
+    name: String,
+    logo_url: String,
 }
 
-enum PlayOutcome {
-    Finished(f64),
-    Skipped(f64),
-    Quit(f64),
+#[derive(Clone)]
+struct StreamItem {
+    slug: String,
+    short_slug: String,
+    name: String,
+    compact_name: String,
+    logo_url: String,
 }
 
-fn play_track(
-    api: &Api,
-    uid: &Option<String>,
-    bytes: Vec<u8>,
-    track: &TrackFull,
-    key_rx: &std::sync::mpsc::Receiver<String>,
-) -> PlayOutcome {
-    let (_stream, handle) = match rodio::OutputStream::try_default() {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("  [warn] нет звукового устройства: {e}");
-            return PlayOutcome::Skipped(0.0);
-        }
-    };
-    let sink = match rodio::Sink::try_new(&handle) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("  [warn] sink: {e}");
-            return PlayOutcome::Skipped(0.0);
-        }
-    };
-    let source = match rodio::Decoder::new(Cursor::new(bytes)) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("  [warn] декодер: {e}");
-            return PlayOutcome::Skipped(0.0);
-        }
-    };
-    sink.append(source);
-    let started = Instant::now();
-    loop {
-        if sink.empty() {
-            return PlayOutcome::Finished(started.elapsed().as_secs_f64());
-        }
-        match key_rx.try_recv() {
-            Ok(cmd) => match cmd.as_str() {
-                "q" => {
-                    sink.stop();
-                    return PlayOutcome::Quit(started.elapsed().as_secs_f64());
+#[derive(Clone)]
+struct TrackMeta {
+    track_id: String,
+    title: String,
+    artist: String,
+    cover_url: String,
+}
+
+fn api_get(client: &Client, path: &str) -> Res<Value> {
+    let resp = client
+        .get(format!("{API_BASE}{path}"))
+        .header("Accept", "application/json")
+        .send()
+        .map_err(|e| format!("сеть: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {} ({path})", resp.status()));
+    }
+    resp.json::<Value>().map_err(|e| format!("json: {e}"))
+}
+
+fn parse_logo(v: &Value) -> String {
+    sized_image(&str_of(v, "logo"), "200x200")
+}
+
+fn fetch_regions(client: &Client) -> Res<Vec<(String, String)>> {
+    let v = api_get(client, "/v1/regions")?;
+    let mut out: Vec<(String, String)> = v
+        .get("cities")
+        .and_then(|c| c.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|c| {
+                    let slug = str_of(c, "slug");
+                    if slug.is_empty() {
+                        None
+                    } else {
+                        Some((slug, str_of(c, "name")))
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    // Закреплённые города API уже ставит первыми; «Россия» — отдельным пунктом в начало списка нет,
+    // регион россии добавляем сами, если его нет среди городов.
+    if !out.iter().any(|(s, _)| s == DEFAULT_REGION) {
+        out.insert(0, (DEFAULT_REGION.to_string(), "Россия".to_string()));
+    }
+    Ok(out)
+}
+
+fn fetch_stations(client: &Client, region: &str) -> Res<Vec<StationItem>> {
+    let v = api_get(client, &format!("/v1/stations?userRegion={region}"))?;
+    Ok(v.get("stations")
+        .and_then(|s| s.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|s| {
+                    let slug = str_of(s, "slug");
+                    if slug.is_empty() {
+                        return None;
+                    }
+                    Some(StationItem {
+                        slug,
+                        name: str_of(s, "name"),
+                        logo_url: s.get("cardInfo").map(parse_logo).unwrap_or_default(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+/// Возвращает (потоки станции, shortSlug потока по умолчанию).
+fn fetch_station_detail(client: &Client, slug: &str, region: &str) -> Res<(Vec<StreamItem>, Option<String>)> {
+    let v = api_get(client, &format!("/v1/stations/{slug}?userRegion={region}"))?;
+    let streams = v
+        .get("streams")
+        .and_then(|s| s.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|s| {
+                    let full = str_of(s, "slug");
+                    if full.is_empty() {
+                        return None;
+                    }
+                    Some(StreamItem {
+                        slug: full,
+                        short_slug: str_of(s, "shortSlug"),
+                        name: str_of(s, "name"),
+                        compact_name: str_of(s, "compactName"),
+                        logo_url: {
+                            let l = parse_logo(s);
+                            if l.is_empty() {
+                                s.get("cardInfo").map(parse_logo).unwrap_or_default()
+                            } else {
+                                l
+                            }
+                        },
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let default_short = v.get("userDefaultStreamSlug").and_then(|x| x.as_str()).map(String::from);
+    Ok((streams, default_short))
+}
+
+fn fetch_stream_url(client: &Client, station_slug: &str, stream_slug: &str) -> Res<String> {
+    let v = api_get(
+        client,
+        &format!("/v1/stations/{station_slug}/streams/{stream_slug}/url"),
+    )?;
+    let url = v.get("url").and_then(|u| u.as_str()).unwrap_or_default().to_string();
+    if url.is_empty() {
+        Err("API не вернул ссылку на поток".into())
+    } else {
+        Ok(url)
+    }
+}
+
+fn fetch_recently_played(client: &Client, station_slug: &str, stream_slug: &str) -> Option<TrackMeta> {
+    let v = api_get(
+        client,
+        &format!("/v1/stations/{station_slug}/streams/{stream_slug}/recently-played"),
+    )
+    .ok()?;
+    let first = v.get("tracks")?.as_array()?.first()?;
+    let track = first.get("track")?;
+    let mut cover = sized_image(&str_of(track, "yandexCover"), "200x200");
+    if cover.is_empty() {
+        cover = str_of(track, "externalCover");
+    }
+    Some(TrackMeta {
+        track_id: {
+            let id = str_of(track, "trackId");
+            if id.is_empty() {
+                let ts = first.get("timestamp").and_then(|t| t.as_i64()).unwrap_or(0);
+                format!("ts:{ts}")
+            } else {
+                id
+            }
+        },
+        title: str_of(track, "title"),
+        artist: str_of(track, "artist"),
+        cover_url: cover,
+    })
+}
+
+// ---------- HLS: плейлисты ----------
+
+struct Variant {
+    bandwidth: u64,
+    codecs: String,
+    url: String,
+}
+
+fn parse_master_playlist(text: &str) -> Vec<Variant> {
+    let mut out = Vec::new();
+    let mut lines = text.lines().peekable();
+    while let Some(line) = lines.next() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("#EXT-X-STREAM-INF:") {
+            let mut bw = 0u64;
+            let mut codecs = String::new();
+            for part in rest.split(',') {
+                if let Some(v) = part.strip_prefix("BANDWIDTH=") {
+                    bw = v.trim().parse().unwrap_or(0);
+                } else if let Some(v) = part.strip_prefix("CODECS=\"") {
+                    codecs = v.trim_end_matches('"').to_string();
                 }
-                "" => {
-                    sink.stop();
-                    return PlayOutcome::Skipped(started.elapsed().as_secs_f64());
-                }
-                "l" | "d" => {
-                    if let Some(uidv) = uid {
-                        let like = cmd == "l";
-                        match api.like(uidv, &track.full_id, like) {
-                            Ok(()) => println!("  [{}] {}", if like { "нравится" } else { "не нравится" }, track.title),
-                            Err(e) => println!("  [ошибка лайка] {e}"),
-                        }
+            }
+            if let Some(uri) = lines.by_ref().find(|l| {
+                let l = l.trim();
+                !l.is_empty() && !l.starts_with('#')
+            }) {
+                out.push(Variant { bandwidth: bw, codecs, url: uri.trim().to_string() });
+            }
+        }
+    }
+    out
+}
+
+fn pick_variant(variants: &[Variant]) -> Option<&Variant> {
+    variants
+        .iter()
+        .filter(|v| v.codecs.contains("mp4a.40.2"))
+        .max_by_key(|v| v.bandwidth)
+        .or_else(|| variants.iter().max_by_key(|v| v.bandwidth))
+}
+
+struct MediaPlaylist {
+    media_seq: u64,
+    target: u64,
+    segments: Vec<(u64, String)>,
+}
+
+fn parse_media_playlist(text: &str) -> MediaPlaylist {
+    let mut media_seq = 0u64;
+    let mut target = 4u64;
+    let mut segments = Vec::new();
+    let mut seq: Option<u64> = None;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if let Some(v) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
+            media_seq = v.trim().parse().unwrap_or(0);
+            seq = Some(media_seq);
+        } else if let Some(v) = line.strip_prefix("#EXT-X-TARGETDURATION:") {
+            target = v.trim().parse().unwrap_or(4).max(1);
+        } else if line.starts_with("#EXTINF") {
+            if seq.is_none() {
+                seq = Some(media_seq);
+            }
+        } else if !line.is_empty() && !line.starts_with('#') {
+            if let Some(s) = seq {
+                segments.push((s, line.to_string()));
+                seq = Some(s + 1);
+            }
+        }
+    }
+    MediaPlaylist { media_seq, target, segments }
+}
+
+// ---------- минимальный MPEG-TS демультиплексор -> ADTS ----------
+
+struct TsDemuxer {
+    buf: Vec<u8>,
+    pmt_pid: Option<u16>,
+    audio_pid: Option<u16>,
+}
+
+impl Default for TsDemuxer {
+    fn default() -> Self {
+        Self { buf: Vec::new(), pmt_pid: None, audio_pid: None }
+    }
+}
+
+impl TsDemuxer {
+    fn feed(&mut self, data: &[u8]) -> Vec<u8> {
+        self.buf.extend_from_slice(data);
+        let mut out = Vec::new();
+        loop {
+            if self.buf.is_empty() {
+                break;
+            }
+            if self.buf[0] != 0x47 {
+                // Ресинхронизация: ищем 0x47, за которым через 188 байт тоже 0x47.
+                let mut found = None;
+                for i in 1..self.buf.len() {
+                    if self.buf[i] == 0x47 && (i + 188 >= self.buf.len() || self.buf[i + 188] == 0x47) {
+                        found = Some(i);
+                        break;
                     }
                 }
-                _ => {}
-            },
-            Err(std::sync::mpsc::TryRecvError::Empty) => {
-                std::thread::sleep(Duration::from_millis(150));
+                match found {
+                    Some(i) => {
+                        self.buf.drain(..i);
+                    }
+                    None => {
+                        if self.buf.len() > 188 {
+                            let keep = self.buf.len() - 187;
+                            self.buf.drain(..keep);
+                        }
+                        break;
+                    }
+                }
+                continue;
             }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                sink.stop();
-                return PlayOutcome::Quit(started.elapsed().as_secs_f64());
+            if self.buf.len() < 188 {
+                break;
+            }
+            let pkt: Vec<u8> = self.buf.drain(..188).collect();
+            self.handle_packet(&pkt, &mut out);
+        }
+        out
+    }
+
+    fn handle_packet(&mut self, p: &[u8], out: &mut Vec<u8>) {
+        let pusi = p[1] & 0x40 != 0;
+        let pid = (((p[1] & 0x1F) as u16) << 8) | p[2] as u16;
+        let afc = (p[3] >> 4) & 3;
+        if afc == 2 {
+            return; // только adaptation field, полезной нагрузки нет
+        }
+        let mut off = 4usize;
+        if afc == 3 {
+            off += 1 + p[4] as usize;
+        }
+        if off >= 188 {
+            return;
+        }
+        let payload = &p[off..];
+
+        if pid == 0 {
+            // PAT: pointer_field, далее секции; записи по 4 байта после заголовка секции (8 байт).
+            if payload.is_empty() {
+                return;
+            }
+            let start = 1 + payload[0] as usize;
+            if start + 12 > payload.len() {
+                return;
+            }
+            let sec_len = (((payload[start + 1] & 0x0F) as usize) << 8) | payload[start + 2] as usize;
+            let end = (start + 3 + sec_len.saturating_sub(4)).min(payload.len()); // без CRC
+            let mut i = start + 8;
+            while i + 4 <= end {
+                let prog = u16::from_be_bytes([payload[i], payload[i + 1]]);
+                let ppid = (((payload[i + 2] & 0x1F) as u16) << 8) | payload[i + 3] as u16;
+                if prog != 0 {
+                    self.pmt_pid = Some(ppid);
+                }
+                i += 4;
+            }
+            return;
+        }
+
+        if Some(pid) == self.pmt_pid {
+            // PMT: после заголовка секции (8) PCR PID (2), program_info_length (2), далее стримы по 5 байт.
+            if payload.is_empty() {
+                return;
+            }
+            let start = 1 + payload[0] as usize;
+            if start + 12 > payload.len() {
+                return;
+            }
+            let sec_len = (((payload[start + 1] & 0x0F) as usize) << 8) | payload[start + 2] as usize;
+            let end = (start + 3 + sec_len.saturating_sub(4)).min(payload.len());
+            let prog_info_len =
+                (((payload[start + 10] & 0x0F) as usize) << 8) | payload[start + 11] as usize;
+            let mut j = start + 12 + prog_info_len;
+            while j + 5 <= end {
+                let st = payload[j];
+                let epid = (((payload[j + 1] & 0x1F) as u16) << 8) | payload[j + 2] as u16;
+                // 0x0F = AAC ADTS, 0x11 = AAC LATM, 0x03/0x04 = MP1/MP2 (на всякий случай)
+                if matches!(st, 0x0F | 0x11 | 0x03 | 0x04) && self.audio_pid.is_none() {
+                    self.audio_pid = Some(epid);
+                }
+                j += 5;
+            }
+            return;
+        }
+
+        if Some(pid) == self.audio_pid {
+            if pusi && payload.len() >= 9 && payload[0] == 0 && payload[1] == 0 && payload[2] == 1 {
+                // Начало PES-пакета: заголовок 9 байт + header_data_length.
+                let start = 9 + payload[8] as usize;
+                if start < payload.len() {
+                    out.extend_from_slice(&payload[start..]);
+                }
+            } else {
+                out.extend_from_slice(payload);
             }
         }
     }
 }
 
-fn run_radio(api: &Api, uid: Option<String>, station: &str, url_only: bool) -> Res<()> {
-    let seeds = seeds_of(station);
-    let first = api.new_session(station, &seeds)?;
-    let mut session_id = first.session_id.clone();
-    let mut batch_id = first.batch_id.clone();
-    let mut pending: VecDeque<TrackFull> = first.tracks.into_iter().collect();
-    api.send_event(&session_id, &batch_id, station, "radioStarted", None, None, None);
+// ---------- разделяемый буфер ADTS между загрузчиком HLS и декодером ----------
 
-    let (key_tx, key_rx) = std::sync::mpsc::channel::<String>();
-    if !url_only {
-        std::thread::spawn(move || {
-            let stdin = io::stdin();
-            for line in stdin.lock().lines() {
-                match line {
-                    Ok(l) => {
-                        if key_tx.send(l.trim().to_ascii_lowercase()).is_err() {
-                            break;
-                        }
+struct SharedState {
+    buf: VecDeque<u8>,
+    stopped: bool,
+    error: Option<String>,
+}
+
+struct Shared {
+    state: Mutex<SharedState>,
+    cond: Condvar,
+}
+
+impl Shared {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(SharedState { buf: VecDeque::new(), stopped: false, error: None }),
+            cond: Condvar::new(),
+        }
+    }
+    fn push(&self, bytes: &[u8]) {
+        let mut st = self.state.lock().unwrap();
+        st.buf.extend(bytes.iter().copied());
+        self.cond.notify_all();
+    }
+    fn len(&self) -> usize {
+        self.state.lock().unwrap().buf.len()
+    }
+    fn stop_with(&self, error: Option<String>) {
+        let mut st = self.state.lock().unwrap();
+        st.stopped = true;
+        if error.is_some() {
+            st.error = error;
+        }
+        self.cond.notify_all();
+    }
+    fn error(&self) -> Option<String> {
+        self.state.lock().unwrap().error.clone()
+    }
+}
+
+struct SharedReader {
+    shared: Arc<Shared>,
+}
+
+impl Read for SharedReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let mut st = self.shared.state.lock().unwrap();
+        loop {
+            if !st.buf.is_empty() {
+                let n = out.len().min(st.buf.len());
+                for slot in out.iter_mut().take(n) {
+                    *slot = st.buf.pop_front().unwrap();
+                }
+                return Ok(n);
+            }
+            if st.stopped {
+                return Ok(0);
+            }
+            let (guard, _timeout) =
+                self.shared.cond.wait_timeout(st, Duration::from_secs(5)).unwrap();
+            st = guard;
+        }
+    }
+}
+
+impl Seek for SharedReader {
+    fn seek(&mut self, _pos: SeekFrom) -> io::Result<u64> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "live stream"))
+    }
+}
+
+impl MediaSource for SharedReader {
+    fn is_seekable(&self) -> bool {
+        false
+    }
+    fn byte_len(&self) -> Option<u64> {
+        None
+    }
+}
+
+// ---------- загрузчик HLS-потока ----------
+
+fn http_text(client: &Client, url: &str) -> Res<String> {
+    let resp = client.get(url).send().map_err(|e| format!("сеть: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {} ({url})", resp.status()));
+    }
+    resp.text().map_err(|e| format!("сеть: {e}"))
+}
+
+fn http_bytes(client: &Client, url: &str) -> Res<Vec<u8>> {
+    let resp = client.get(url).send().map_err(|e| format!("сеть: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {} ({url})", resp.status()));
+    }
+    resp.bytes().map(|b| b.to_vec()).map_err(|e| format!("сеть: {e}"))
+}
+
+fn hls_worker(client: Client, master_url: String, shared: Arc<Shared>, stop: Arc<AtomicBool>) {
+    let run = |client: &Client, shared: &Shared, stop: &AtomicBool| -> Res<()> {
+        let master_text = http_text(client, &master_url)?;
+        let variants = parse_master_playlist(&master_text);
+        let variant = pick_variant(&variants).ok_or("в мастер-плейлисте нет вариантов аудио")?;
+        let media_url = resolve_url(&master_url, &variant.url);
+        let mut demuxer = TsDemuxer::default();
+        let mut next_seq: Option<u64> = None;
+        let mut failures = 0u32;
+        while !stop.load(Ordering::Relaxed) {
+            // Не даём буферу разрастись при паузе.
+            while shared.len() > BUFFER_CAP && !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            let text = match http_text(client, &media_url) {
+                Ok(t) => t,
+                Err(e) => {
+                    failures += 1;
+                    if failures > 6 {
+                        return Err(format!("плейлист недоступен: {e}"));
                     }
-                    Err(_) => break,
+                    std::thread::sleep(Duration::from_secs(2));
+                    continue;
+                }
+            };
+            let pl = parse_media_playlist(&text);
+            failures = 0;
+            let first_seq = pl.media_seq;
+            let mut ns = next_seq.unwrap_or(first_seq);
+            if ns < first_seq {
+                ns = first_seq; // отстали от живого края — прыгаем к началу окна
+            }
+            let mut downloaded = false;
+            for (seq, uri) in &pl.segments {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                if *seq < ns {
+                    continue;
+                }
+                let seg_url = resolve_url(&media_url, uri);
+                match http_bytes(client, &seg_url) {
+                    Ok(bytes) => {
+                        let adts = demuxer.feed(&bytes);
+                        if !adts.is_empty() {
+                            shared.push(&adts);
+                        }
+                        downloaded = true;
+                        ns = seq + 1;
+                    }
+                    Err(e) => {
+                        failures += 1;
+                        if failures > 6 {
+                            return Err(format!("сегмент недоступен: {e}"));
+                        }
+                        break;
+                    }
+                }
+            }
+            next_seq = Some(ns);
+            if !downloaded {
+                std::thread::sleep(Duration::from_secs((pl.target / 2).max(1)));
+            } else {
+                std::thread::sleep(Duration::from_millis(800));
+            }
+        }
+        Ok(())
+    };
+    let result = run(&client, &shared, &stop);
+    shared.stop_with(result.err());
+}
+
+// ---------- rodio Source поверх живого ADTS/AAC ----------
+
+struct HlsSource {
+    reader: AdtsReader,
+    decoder: AacDecoder,
+    samples: VecDeque<i16>,
+    channels: u16,
+    rate: u32,
+}
+
+impl HlsSource {
+    fn new(shared: Arc<Shared>) -> Res<Self> {
+        let mss = MediaSourceStream::new(
+            Box::new(SharedReader { shared }),
+            MediaSourceStreamOptions::default(),
+        );
+        let mut reader = AdtsReader::try_new(mss, &FormatOptions::default())
+            .map_err(|e| format!("ADTS: {e}"))?;
+        let params: CodecParameters = reader
+            .tracks()
+            .first()
+            .map(|t| t.codec_params.clone())
+            .ok_or("нет аудиодорожки в потоке")?;
+        let decoder = AacDecoder::try_new(&params, &DecoderOptions::default())
+            .map_err(|e| format!("AAC-декодер: {e}"))?;
+        let channels = params.channels.map(|c| c.count() as u16).unwrap_or(2);
+        let rate = params.sample_rate.unwrap_or(44100);
+        Ok(Self { reader, decoder, samples: VecDeque::new(), channels, rate })
+    }
+
+    fn refill(&mut self) -> bool {
+        for _ in 0..16 {
+            match self.reader.next_packet() {
+                Ok(Some(packet)) => match self.decoder.decode(&packet) {
+                    Ok(decoded) => {
+                        let mut sb = SampleBuffer::<i16>::new(decoded.capacity() as u64, *decoded.spec());
+                        sb.copy_interleaved_ref(decoded);
+                        self.samples.extend(sb.samples().iter().copied());
+                        return !self.samples.is_empty();
+                    }
+                    Err(_) => continue, // битый пакет — пропускаем
+                },
+                Ok(None) => return false,
+                Err(_) => return false,
+            }
+        }
+        false
+    }
+}
+
+impl Iterator for HlsSource {
+    type Item = i16;
+    fn next(&mut self) -> Option<i16> {
+        if self.samples.is_empty() && !self.refill() {
+            return None;
+        }
+        self.samples.pop_front()
+    }
+}
+
+impl rodio::Source for HlsSource {
+    fn current_frame_len(&self) -> Option<usize> {
+        Some(self.samples.len() / self.channels.max(1) as usize)
+    }
+    fn channels(&self) -> u16 {
+        self.channels
+    }
+    fn sample_rate(&self) -> u32 {
+        self.rate
+    }
+    fn total_duration(&self) -> Option<Duration> {
+        None
+    }
+}
+
+// ---------- фоновые сообщения в GUI ----------
+
+struct PlayerParts {
+    sink: rodio::Sink,
+    stop: Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    shared: Arc<Shared>,
+    station: String,
+    stream: String,
+}
+
+enum Msg {
+    Regions(Vec<(String, String)>),
+    Stations(Vec<StationItem>),
+    Streams { station: String, streams: Vec<StreamItem>, default_short: Option<String> },
+    PlayerReady(Box<PlayerParts>),
+    PlayerErr(String),
+    Meta(Option<TrackMeta>),
+    Bytes { key: String, bytes: Vec<u8> },
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum PlayState {
+    Idle,
+    Loading,
+    Playing,
+    Paused,
+}
+
+struct App {
+    client: Client,
+    tx: mpsc::Sender<Msg>,
+    rx: mpsc::Receiver<Msg>,
+    output: Option<(rodio::OutputStream, rodio::OutputStreamHandle)>,
+    regions: Vec<(String, String)>,
+    region_slug: String,
+    stations: Vec<StationItem>,
+    search: String,
+    selected_station: Option<usize>,
+    streams: Vec<StreamItem>,
+    selected_stream: Option<usize>,
+    streams_for: String,
+    state: PlayState,
+    player: Option<PlayerParts>,
+    pending_station: String,
+    pending_stream: String,
+    volume: f32,
+    now: Option<TrackMeta>,
+    textures: HashMap<String, egui::TextureHandle>,
+    status: String,
+    error: Option<String>,
+    last_meta_poll: Instant,
+    last_restart: Instant,
+    listen_base: Duration,
+    listen_started: Option<Instant>,
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        // Шрифт с кириллицей (Noto Sans) — дефолтные шрифты egui её не покрывают.
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.font_data.insert(
+            "noto".to_string(),
+            egui::FontData::from_static(include_bytes!("../assets/fonts/NotoSans-Regular.ttf")).into(),
+        );
+        if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+            fam.insert(0, "noto".to_string());
+        }
+        cc.egui_ctx.set_fonts(fonts);
+        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+
+        let client = http_client().expect("http client");
+        let (tx, rx) = mpsc::channel::<Msg>();
+        let output = rodio::OutputStream::try_default().ok();
+        let mut app = Self {
+            client,
+            tx,
+            rx,
+            output,
+            regions: Vec::new(),
+            region_slug: DEFAULT_REGION.to_string(),
+            stations: Vec::new(),
+            search: String::new(),
+            selected_station: None,
+            streams: Vec::new(),
+            selected_stream: None,
+            streams_for: String::new(),
+            state: PlayState::Idle,
+            player: None,
+            pending_station: String::new(),
+            pending_stream: String::new(),
+            volume: 0.8,
+            now: None,
+            textures: HashMap::new(),
+            status: "Загрузка списка станций…".to_string(),
+            error: None,
+            last_meta_poll: Instant::now() - Duration::from_secs(60),
+            last_restart: Instant::now(),
+            listen_base: Duration::ZERO,
+            listen_started: None,
+        };
+        if app.output.is_none() {
+            app.error = Some("Нет звукового устройства".to_string());
+        }
+        let tx2 = app.tx.clone();
+        let client2 = app.client.clone();
+        std::thread::spawn(move || {
+            let _ = tx2.send(Msg::Regions(fetch_regions(&client2).unwrap_or_default()));
+        });
+        app
+    }
+
+    fn region_name(&self) -> String {
+        if self.region_slug == DEFAULT_REGION {
+            return "Россия".to_string();
+        }
+        self.regions
+            .iter()
+            .find(|(s, _)| *s == self.region_slug)
+            .map(|(_, n)| n.clone())
+            .unwrap_or_else(|| self.region_slug.clone())
+    }
+
+    fn spawn_stations(&self) {
+        let tx = self.tx.clone();
+        let client = self.client.clone();
+        let region = self.region_slug.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(match fetch_stations(&client, &region) {
+                Ok(st) => Msg::Stations(st),
+                Err(_) => Msg::Stations(Vec::new()),
+            });
+        });
+    }
+
+    fn select_station(&mut self, idx: usize) {
+        if self.selected_station == Some(idx) {
+            return;
+        }
+        self.selected_station = Some(idx);
+        self.streams.clear();
+        self.selected_stream = None;
+        self.streams_for = self.stations[idx].slug.clone();
+        self.spawn_logo(format!("logo:{}", self.stations[idx].slug.clone()), self.stations[idx].logo_url.clone());
+        let tx = self.tx.clone();
+        let client = self.client.clone();
+        let slug = self.stations[idx].slug.clone();
+        let region = self.region_slug.clone();
+        std::thread::spawn(move || {
+            let (streams, default_short) =
+                fetch_station_detail(&client, &slug, &region).unwrap_or_default();
+            let _ = tx.send(Msg::Streams { station: slug, streams, default_short });
+        });
+    }
+
+    fn spawn_logo(&self, key: String, url: String) {
+        if url.is_empty() || self.textures.contains_key(&key) {
+            return;
+        }
+        let tx = self.tx.clone();
+        let client = self.client.clone();
+        std::thread::spawn(move || {
+            if let Ok(bytes) = http_bytes(&client, &url) {
+                let _ = tx.send(Msg::Bytes { key, bytes });
+            }
+        });
+    }
+
+    fn current_slugs(&self) -> Option<(String, String)> {
+        let si = self.selected_station?;
+        let ti = self.selected_stream?;
+        Some((self.stations[si].slug.clone(), self.streams[ti].slug.clone()))
+    }
+
+    fn start_playback(&mut self) {
+        let Some((station, stream)) = self.current_slugs() else {
+            return;
+        };
+        if self.output.is_none() {
+            self.error = Some("Нет звукового устройства".to_string());
+            return;
+        }
+        self.stop_player();
+        self.state = PlayState::Loading;
+        self.error = None;
+        self.status = "Подключение к потоку…".to_string();
+        self.pending_station = station.clone();
+        self.pending_stream = stream.clone();
+        let tx = self.tx.clone();
+        let client = self.client.clone();
+        let volume = self.volume;
+        let handle = self.output.as_ref().unwrap().1.clone();
+        std::thread::spawn(move || {
+            let url = match fetch_stream_url(&client, &station, &stream) {
+                Ok(u) => u,
+                Err(e) => {
+                    let _ = tx.send(Msg::PlayerErr(e));
+                    return;
+                }
+            };
+            let shared = Arc::new(Shared::new());
+            let stop = Arc::new(AtomicBool::new(false));
+            let worker = {
+                let shared2 = shared.clone();
+                let stop2 = stop.clone();
+                let client2 = client.clone();
+                std::thread::spawn(move || hls_worker(client2, url, shared2, stop2))
+            };
+            let source = match HlsSource::new(shared.clone()) {
+                Ok(s) => s,
+                Err(e) => {
+                    stop.store(true, Ordering::Relaxed);
+                    shared.stop_with(Some(e.clone()));
+                    let _ = tx.send(Msg::PlayerErr(e));
+                    return;
+                }
+            };
+            match rodio::Sink::try_new(&handle) {
+                Ok(sink) => {
+                    sink.set_volume(volume);
+                    sink.append(source);
+                    let _ = tx.send(Msg::PlayerReady(Box::new(PlayerParts {
+                        sink,
+                        stop,
+                        worker: Some(worker),
+                        shared,
+                        station: station.clone(),
+                        stream: stream.clone(),
+                    })));
+                }
+                Err(e) => {
+                    stop.store(true, Ordering::Relaxed);
+                    shared.stop_with(Some(format!("звук: {e}")));
+                    let _ = tx.send(Msg::PlayerErr(format!("звук: {e}")));
                 }
             }
         });
     }
 
-    println!("\nСтанция {station:?}. Enter — следующий, l — нравится, d — не нравится, q — выход\n");
-    let mut recent_set: HashSet<String> = HashSet::new();
-    let mut recent_queue: VecDeque<String> = VecDeque::new();
-    let mut played_ids: Vec<String> = Vec::new();
-    let mut number = 0u64;
+    fn stop_player(&mut self) {
+        if let Some(mut p) = self.player.take() {
+            p.stop.store(true, Ordering::Relaxed);
+            p.shared.stop_with(None);
+            p.sink.stop();
+            if let Some(h) = p.worker.take() {
+                let _ = h.join();
+            }
+        }
+        if self.state == PlayState::Playing || self.state == PlayState::Paused {
+            self.listen_base += self.listen_started.map(|t| t.elapsed()).unwrap_or_default();
+            self.listen_started = None;
+        }
+        self.state = PlayState::Idle;
+    }
 
-    'outer: loop {
-        // Следующий неотыгранный трек из пачки (с окном дедупа).
-        let track = loop {
-            if pending.is_empty() {
-                let queue: Vec<String> = played_ids
+    fn toggle_pause(&mut self) {
+        match self.state {
+            PlayState::Playing => {
+                if let Some(p) = &self.player {
+                    p.sink.pause();
+                }
+                self.listen_base += self.listen_started.map(|t| t.elapsed()).unwrap_or_default();
+                self.listen_started = None;
+                self.state = PlayState::Paused;
+            }
+            PlayState::Paused => {
+                if let Some(p) = &self.player {
+                    p.sink.play();
+                }
+                self.listen_started = Some(Instant::now());
+                self.state = PlayState::Playing;
+            }
+            _ => self.start_playback(),
+        }
+    }
+
+    fn poll_meta(&mut self, force: bool) {
+        if !force && self.last_meta_poll.elapsed() < Duration::from_secs(15) {
+            return;
+        }
+        let (station, stream) = if self.state == PlayState::Loading || self.player.is_some() {
+            (self.pending_station.clone(), self.pending_stream.clone())
+        } else {
+            match self.current_slugs() {
+                Some(v) => v,
+                None => return,
+            }
+        };
+        if station.is_empty() {
+            return;
+        }
+        self.last_meta_poll = Instant::now();
+        let tx = self.tx.clone();
+        let client = self.client.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::Meta(fetch_recently_played(&client, &station, &stream)));
+        });
+    }
+
+    fn handle_msg(&mut self, ctx: &egui::Context, msg: Msg) {
+        match msg {
+            Msg::Regions(regions) => {
+                self.regions = regions;
+                self.spawn_stations();
+            }
+            Msg::Stations(stations) => {
+                self.stations = stations;
+                self.status = format!("Станций: {}", self.stations.len());
+                let idx = self
+                    .stations
                     .iter()
-                    .rev()
-                    .take(10)
-                    .rev()
-                    .cloned()
-                    .collect();
-                match api.session_tracks(&session_id, &queue) {
-                    Ok(b) => {
-                        session_id = b.session_id;
-                        batch_id = b.batch_id;
-                        pending = b.tracks.into_iter().collect();
-                    }
-                    Err(e) => {
-                        eprintln!("  сессия недоступна ({e}), начинаю новую...");
-                        let b = api.new_session(station, &seeds)?;
-                        session_id = b.session_id;
-                        batch_id = b.batch_id;
-                        pending = b.tracks.into_iter().collect();
-                        api.send_event(&session_id, &batch_id, station, "radioStarted", None, None, None);
-                    }
-                }
-                continue;
-            }
-            let t = pending.pop_front().expect("pending non-empty");
-            if recent_set.contains(&t.full_id) {
-                continue;
-            }
-            if recent_queue.len() >= DEDUP_WINDOW {
-                if let Some(old) = recent_queue.pop_front() {
-                    recent_set.remove(&old);
+                    .position(|s| s.slug == "europa-plus")
+                    .or(if self.stations.is_empty() { None } else { Some(0) });
+                if let Some(i) = idx {
+                    self.select_station(i);
                 }
             }
-            recent_queue.push_back(t.full_id.clone());
-            recent_set.insert(t.full_id.clone());
-            break t;
-        };
-
-        number += 1;
-        println!(
-            "\n[{number}] {} — {} ({})",
-            track.artists,
-            track.title,
-            fmt_clock(track.duration_sec())
-        );
-        api.send_event(
-            &session_id,
-            &batch_id,
-            station,
-            "trackStarted",
-            Some(&track.full_id),
-            None,
-            None,
-        );
-        played_ids.push(track.full_id.clone());
-        if played_ids.len() > 200 {
-            played_ids.drain(..100);
-        }
-
-        let url = match api.stream_url(&track.full_id) {
-            Ok(u) => u,
-            Err(e) => {
-                eprintln!("  нет ссылки на стрим ({e}), пропускаю");
-                api.send_event(&session_id, &batch_id, station, "skip", Some(&track.full_id), Some(0.0), Some(track.duration_sec()));
-                continue 'outer;
+            Msg::Streams { station, streams, default_short } => {
+                if self.streams_for == station {
+                    self.streams = streams;
+                    self.selected_stream = default_short
+                        .as_ref()
+                        .and_then(|d| self.streams.iter().position(|s| &s.short_slug == d))
+                        .or_else(|| self.streams.iter().position(|s| s.short_slug == "russia"))
+                        .or_else(|| self.streams.iter().position(|s| s.slug.ends_with("-russia")))
+                        .or(if self.streams.is_empty() { None } else { Some(0) });
+                }
             }
-        };
-        if url_only {
-            println!("{url}");
-            api.send_event(
-                &session_id,
-                &batch_id,
-                station,
-                "trackFinished",
-                Some(&track.full_id),
-                Some(track.duration_sec()),
-                Some(track.duration_sec()),
-            );
-            continue 'outer;
-        }
-        let bytes = match api.download_bytes(&url) {
-            Ok(b) => b,
-            Err(e) => {
-                eprintln!("  ошибка загрузки ({e}), пропускаю");
-                api.send_event(&session_id, &batch_id, station, "skip", Some(&track.full_id), Some(0.0), Some(track.duration_sec()));
-                continue 'outer;
+            Msg::PlayerReady(parts) => {
+                if self.state != PlayState::Loading {
+                    // «Стоп» нажали, пока поток подключался: гасим воркер и выходим.
+                    parts.stop.store(true, Ordering::Relaxed);
+                    parts.shared.stop_with(None);
+                    return;
+                }
+                self.listen_base = Duration::ZERO;
+                self.listen_started = Some(Instant::now());
+                self.player = Some(*parts);
+                self.state = PlayState::Playing;
+                self.status = "В эфире".to_string();
+                self.error = None;
+                self.last_restart = Instant::now();
+                self.poll_meta(true);
             }
-        };
-        match play_track(api, &uid, bytes, &track, &key_rx) {
-            PlayOutcome::Finished(played) => {
-                api.send_event(&session_id, &batch_id, station, "trackFinished", Some(&track.full_id), Some(played), Some(track.duration_sec()));
+            Msg::PlayerErr(e) => {
+                self.state = PlayState::Idle;
+                self.error = Some(e);
             }
-            PlayOutcome::Skipped(played) => {
-                api.send_event(&session_id, &batch_id, station, "skip", Some(&track.full_id), Some(played), Some(track.duration_sec()));
+            Msg::Meta(meta) => {
+                if let Some(m) = meta {
+                    let changed = self.now.as_ref().map(|n| n.track_id.clone()) != Some(m.track_id.clone());
+                    if changed {
+                        let key = format!("meta:{}", m.track_id);
+                        self.spawn_logo(key, m.cover_url.clone());
+                    }
+                    self.now = Some(m);
+                }
             }
-            PlayOutcome::Quit(played) => {
-                api.send_event(&session_id, &batch_id, station, "skip", Some(&track.full_id), Some(played), Some(track.duration_sec()));
-                break 'outer;
+            Msg::Bytes { key, bytes } => {
+                if let Ok(img) = image::load_from_memory(&bytes) {
+                    let rgba = img.to_rgba8();
+                    let (w, h) = rgba.dimensions();
+                    let color = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.into_raw());
+                    let tex = ctx.load_texture(&key, color, egui::TextureOptions::default());
+                    if self.textures.len() > 24 {
+                        self.textures.clear();
+                    }
+                    self.textures.insert(key, tex);
+                }
             }
         }
     }
-    println!("Пока!");
-    Ok(())
+
+    fn listen_elapsed(&self) -> Duration {
+        self.listen_base
+            + if self.state == PlayState::Playing {
+                self.listen_started.map(|t| t.elapsed()).unwrap_or_default()
+            } else {
+                Duration::ZERO
+            }
+    }
+
+    fn tex_image(&self, ui: &mut egui::Ui, key: &str, size: f32) {
+        if let Some(tex) = self.textures.get(key) {
+            let img = egui::Image::new(egui::load::SizedTexture::new(tex.id(), tex.size_vec2()))
+                .fit_to_exact_size(egui::vec2(size, size));
+            ui.add(img);
+        } else {
+            ui.label("♪");
+        }
+    }
 }
 
-// ---------- main ----------
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        while let Ok(msg) = self.rx.try_recv() {
+            self.handle_msg(ctx, msg);
+        }
+        self.poll_meta(false);
 
-const USAGE: &str = "yam-radio — радио Яндекс Музыки (вход только по аккаунту)\n\n\
-  --station <seed>   станция, по умолчанию user:onyourwave («Моя волна»)\n\
-                     пример: --station genre:jazz (список: --list-stations)\n\
-  --list-stations    список станций и выход\n\
-  --check            smoke-тест без звука: вход → сессия → ссылка на стрим\n\
-  --url-only         не играть звук, печатать прямые ссылки на mp3\n\
-  --token <oauth>    использовать готовый OAuth-токен вместо входа по коду\n\
-  Enter — следующий трек, l — нравится, d — не нравится, q — выход";
-
-fn real_main() -> i32 {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut station = WAVE_SEED.to_string();
-    let mut list_only = false;
-    let mut check_only = false;
-    let mut url_only = false;
-    let mut token_override: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--help" | "-h" => {
-                println!("{USAGE}");
-                return 0;
-            }
-            "--list-stations" => list_only = true,
-            "--check" => check_only = true,
-            "--url-only" => url_only = true,
-            "--station" => {
-                if i + 1 < args.len() {
-                    i += 1;
-                    station = args[i].clone();
+        // Автопереподключение, если поток оборвался.
+        if self.state == PlayState::Playing && self.last_restart.elapsed() > Duration::from_secs(5) {
+            let ended = self.player.as_ref().map(|p| p.sink.empty()).unwrap_or(false);
+            if ended {
+                if let Some(p) = &self.player {
+                    if let Some(e) = p.shared.error() {
+                        self.error = Some(e);
+                    }
                 }
+                self.last_restart = Instant::now();
+                self.start_playback();
             }
-            "--token" => {
-                if i + 1 < args.len() {
-                    i += 1;
-                    token_override = Some(args[i].clone());
-                }
-            }
-            other => eprintln!("неизвестный аргумент: {other} (подсказка: --help)"),
         }
-        i += 1;
-    }
 
-    let oauth = match oauth_client() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("ошибка: {e}");
-            return 1;
-        }
-    };
-    let token = match obtain_token(&oauth, token_override) {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("ошибка входа: {e}");
-            return 1;
-        }
-    };
-    let http = match Client::builder().timeout(Duration::from_secs(30)).build() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("ошибка: {e}");
-            return 1;
-        }
-    };
-    let api = Api { http, token };
-
-    let account = api.account().ok();
-    if let Some((_, login, plus)) = &account {
-        println!("Аккаунт: {login}, подписка: {}", if *plus { "есть" } else { "нет (превью 30 сек)" });
-    }
-    let uid = account.map(|(u, _, _)| u);
-
-    if list_only {
-        return match api.stations_list() {
-            Ok(list) => {
-                for (seed, name) in list {
-                    println!("{seed}\t{name}");
-                }
-                0
-            }
-            Err(e) => {
-                eprintln!("ошибка: {e}");
-                1
-            }
-        };
-    }
-
-    let seeds = seeds_of(&station);
-    if check_only {
-        return match api.new_session(&station, &seeds) {
-            Ok(batch) => match batch.tracks.first() {
-                Some(t) => {
-                    println!("трек: {} — {} ({})", t.artists, t.title, t.full_id);
-                    match api.stream_url(&t.full_id) {
-                        Ok(_) => {
-                            println!("stream url: OK");
-                            0
+        let regions_snapshot = self.regions.clone();
+        let mut new_region: Option<String> = None;
+        egui::TopBottomPanel::top("top").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading("Яндекс Радио");
+                let current = self.region_name();
+                egui::ComboBox::from_label("Регион")
+                    .selected_text(current)
+                    .show_ui(ui, |ui| {
+                        let mut tmp = self.region_slug.clone();
+                        for (slug, name) in &regions_snapshot {
+                            if ui.selectable_value(&mut tmp, slug.clone(), name.as_str()).changed()
+                                && tmp != self.region_slug
+                            {
+                                new_region = Some(tmp.clone());
+                            }
                         }
-                        Err(e) => {
-                            eprintln!("ошибка ссылки на стрим: {e}");
-                            1
+                    });
+                ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Поиск станции").desired_width(220.0));
+            });
+        });
+        if let Some(region) = new_region {
+            self.region_slug = region;
+            self.stop_player();
+            self.selected_station = None;
+            self.stations.clear();
+            self.streams.clear();
+            self.status = "Загрузка списка станций…".to_string();
+            self.spawn_stations();
+        }
+
+        egui::SidePanel::left("stations").default_width(230.0).show(ctx, |ui| {
+            ui.heading("Станции");
+            ui.separator();
+            if self.stations.is_empty() {
+                ui.label("Загрузка…");
+            }
+            let needle = self.search.to_lowercase();
+            let filtered: Vec<usize> = self
+                .stations
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| needle.is_empty() || s.name.to_lowercase().contains(&needle))
+                .map(|(i, _)| i)
+                .collect();
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                for i in filtered {
+                    let sel = self.selected_station == Some(i);
+                    if ui.selectable_label(sel, self.stations[i].name.as_str()).clicked() {
+                        self.select_station(i);
+                    }
+                }
+            });
+        });
+
+        egui::TopBottomPanel::bottom("footer").show(ctx, |ui| {
+            ui.small("radio.yandex.ru • публичное API без авторизации • неофициальный клиент на Rust/egui");
+        });
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let Some(si) = self.selected_station else {
+                ui.label("Выберите станцию слева.");
+                return;
+            };
+            let station = self.stations[si].clone();
+            ui.horizontal(|ui| {
+                self.tex_image(ui, &format!("logo:{}", station.slug), 120.0);
+                ui.vertical(|ui| {
+                    ui.heading(station.name.as_str());
+                    if self.streams.is_empty() {
+                        ui.label("Загрузка потоков (регионов)…");
+                    }
+                });
+            });
+            if !self.streams.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Регион вещания:");
+                    let streams_snapshot: Vec<StreamItem> = self.streams.clone();
+                    let mut clicked_stream: Option<usize> = None;
+                    for (i, s) in streams_snapshot.iter().enumerate() {
+                        let sel = self.selected_stream == Some(i);
+                        let label = if s.compact_name.is_empty() { s.name.clone() } else { s.compact_name.clone() };
+                        if ui.selectable_label(sel, label).clicked() {
+                            clicked_stream = Some(i);
+                        }
+                    }
+                    if let Some(i) = clicked_stream {
+                        self.selected_stream = Some(i);
+                        if self.player.is_some() || self.state == PlayState::Loading {
+                            self.start_playback();
+                        }
+                    }
+                });
+            }
+
+            ui.add_space(10.0);
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    match &self.now {
+                        Some(m) => {
+                            self.tex_image(ui, &format!("meta:{}", m.track_id), 96.0);
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new("● LIVE").color(egui::Color32::RED).strong());
+                                    ui.label(format!("в эфире {}", fmt_clock(self.listen_elapsed())));
+                                });
+                                ui.label("Сейчас играет:");
+                                ui.heading(m.title.as_str());
+                                ui.label(m.artist.as_str());
+                            });
+                        }
+                        None => {
+                            ui.label("♪");
+                            ui.label("Нажмите «Играть» — здесь появится текущий трек.");
+                        }
+                    }
+                });
+            });
+
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let play_label = match self.state {
+                    PlayState::Playing => "❚❚ Пауза",
+                    PlayState::Loading => "Подключение…",
+                    _ => "▶ Играть",
+                };
+                if ui.button(play_label).clicked() && self.state != PlayState::Loading {
+                    self.toggle_pause();
+                }
+                if ui.button("■ Стоп").clicked() {
+                    self.stop_player();
+                    self.status = "Остановлено".to_string();
+                }
+                ui.add(egui::Slider::new(&mut self.volume, 0.0..=1.0).text("Громкость"));
+                if let Some(p) = &self.player {
+                    p.sink.set_volume(self.volume);
+                }
+            });
+            if let Some(e) = &self.error {
+                ui.label(egui::RichText::new(e).color(egui::Color32::LIGHT_RED));
+            } else if self.state == PlayState::Loading || self.state == PlayState::Playing || self.state == PlayState::Paused {
+                ui.label(self.status.as_str());
+            }
+        });
+
+        ctx.request_repaint_after(Duration::from_millis(300));
+    }
+}
+
+fn cli_check() -> i32 {
+    let client = match http_client() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("ошибка: {e}");
+            return 1;
+        }
+    };
+    match fetch_stations(&client, DEFAULT_REGION) {
+        Ok(stations) => println!("станций: {}", stations.len()),
+        Err(e) => {
+            eprintln!("ошибка списка станций: {e}");
+            return 1;
+        }
+    }
+    match fetch_stream_url(&client, "europa-plus", "russia") {
+        Ok(url) => {
+            println!("поток europa-plus/russia: {url}");
+            match http_text(&client, &url) {
+                Ok(master) => {
+                    let variants = parse_master_playlist(&master);
+                    match pick_variant(&variants) {
+                        Some(v) => println!("вариант: {} kbps {}", v.bandwidth / 1000, v.codecs),
+                        None => {
+                            eprintln!("нет вариантов в мастер-плейлисте");
+                            return 1;
                         }
                     }
                 }
-                None => {
-                    eprintln!("сессия вернула пустую пачку треков");
-                    1
+                Err(e) => {
+                    eprintln!("ошибка плейлиста: {e}");
+                    return 1;
                 }
-            },
-            Err(e) => {
-                eprintln!("ошибка сессии ротора: {e}");
-                1
             }
-        };
-    }
-
-    match run_radio(&api, uid, &station, url_only) {
-        Ok(()) => 0,
+        }
         Err(e) => {
-            eprintln!("ошибка: {e} (станции: --list-stations)");
-            1
+            eprintln!("ошибка ссылки на поток: {e}");
+            return 1;
         }
     }
+    if let Some(m) = fetch_recently_played(&client, "europa-plus", "russia") {
+        println!("сейчас играет: {} — {}", m.artist, m.title);
+    }
+    0
 }
 
 fn main() {
-    std::process::exit(real_main());
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--check" || a == "-h" || a == "--help") {
+        if args.iter().any(|a| a == "-h" || a == "--help") {
+            println!("YamRadio — Яндекс Радио (GUI). Без аргументов запускается графический плеер.\n  --check   консольная проверка API и потока без звука");
+            std::process::exit(0);
+        }
+        std::process::exit(cli_check());
+    }
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([780.0, 540.0])
+            .with_min_inner_size([600.0, 440.0])
+            .with_title("Яндекс Радио"),
+        ..Default::default()
+    };
+    if let Err(e) = eframe::run_native(
+        "Яндекс Радио",
+        options,
+        Box::new(|cc| Ok(Box::new(App::new(cc)))),
+    ) {
+        eprintln!("ошибка GUI: {e}");
+        std::process::exit(1);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn ts_packet(pid: u16, pusi: bool, payload: &[u8]) -> Vec<u8> {
+        let mut p = vec![0u8; 188];
+        p[0] = 0x47;
+        p[1] = ((pid >> 8) as u8 & 0x1F) | if pusi { 0x40 } else { 0 };
+        p[2] = (pid & 0xFF) as u8;
+        p[3] = 0x10; // payload only
+        p[4..4 + payload.len()].copy_from_slice(payload);
+        p
+    }
+
+    fn pat_packet(pmt_pid: u16) -> Vec<u8> {
+        // pointer(0) + table_id(0) + sec_len(9+4=13 -> 0xB0 0x0D) + tsid + ver + sec + last + entry + crc(4 zero)
+        let mut pl = vec![0u8, 0x00, 0xB0, 0x0D, 0x00, 0x01, 0xC1, 0x00, 0x00];
+        pl.push(0x00); // program 1 (high byte)
+        pl.push(0x01); // program 1 (low)
+        pl.push(0xF0 | ((pmt_pid >> 8) as u8 & 0x1F));
+        pl.push((pmt_pid & 0xFF) as u8);
+        pl.extend_from_slice(&[0, 0, 0, 0]); // CRC-заглушка
+        ts_packet(0, true, &pl)
+    }
+
+    fn pmt_packet(pmt_pid: u16, audio_pid: u16) -> Vec<u8> {
+        // pointer(0) + table_id(2) + sec_len + ... короткий PMT с одним AAC-стримом
+        let mut pl = vec![0u8, 0x02];
+        let body: Vec<u8> = vec![
+            0xB0, 0x17, // section_length = 23 (без CRC учтён приблизительно)
+            0x00, 0x01, // tsid
+            0xC1, 0x00, 0x00, // версия/секции
+            0xE0 | ((audio_pid >> 8) as u8 & 0x1F), (audio_pid & 0xFF) as u8, // PCR PID (совпадёт с audio)
+            0xF0, 0x00, // program_info_length = 0
+            0x0F, // stream_type AAC ADTS
+            0xE0 | ((audio_pid >> 8) as u8 & 0x1F), (audio_pid & 0xFF) as u8, // elementary PID
+            0xF0, 0x00, // ES_info_length = 0
+        ];
+        pl.extend_from_slice(&body);
+        pl.extend_from_slice(&[0, 0, 0, 0]); // CRC
+        ts_packet(pmt_pid, true, &pl)
+    }
+
+    fn pes_packet(audio_pid: u16, pusi: bool, payload: &[u8]) -> Vec<u8> {
+        let mut pl = Vec::new();
+        if pusi {
+            pl.extend_from_slice(&[0, 0, 1, 0xC0, 0, 0, 0x80, 0x00, 0x00]);
+        }
+        pl.extend_from_slice(payload);
+        ts_packet(audio_pid, pusi, &pl)
+    }
+
     #[test]
-    fn direct_mp3_signs_with_salt() {
-        let xml = "<download-info><host>storage.mds.yandex.net</host><path>/x/y</path><ts>1700000000</ts><s>abc</s></download-info>";
-        let sign = md5_hex(format!("{MP3_SALT}x/yabc").as_bytes());
+    fn ts_demux_extracts_adts_payload() {
+        let mut d = TsDemuxer::default();
+        let mut stream = Vec::new();
+        stream.extend(pat_packet(0x1000));
+        stream.extend(pmt_packet(0x1000, 0x101));
+        stream.extend(pes_packet(0x101, true, b"HELLO-"));
+        stream.extend(pes_packet(0x101, false, b"AAC-FRAME"));
+        let out = d.feed(&stream);
+        assert_eq!(out, b"HELLO-AAC-FRAME".to_vec());
+    }
+
+    #[test]
+    fn ts_demux_survives_split_packets() {
+        let mut d = TsDemuxer::default();
+        let mut stream = Vec::new();
+        stream.extend(pat_packet(0x1000));
+        stream.extend(pmt_packet(0x1000, 0x101));
+        stream.extend(pes_packet(0x101, true, b"ABCDEF"));
+        let half = stream.len() / 2;
+        let mut out = d.feed(&stream[..half]);
+        out.extend(d.feed(&stream[half..]));
+        assert_eq!(out, b"ABCDEF".to_vec());
+    }
+
+    #[test]
+    fn master_playlist_picks_aac_lc() {
+        let text = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=116400,CODECS=\"mp4a.40.2\"\n112/playlist.m3u8?hlssid=x\n#EXT-X-STREAM-INF:BANDWIDTH=68400,CODECS=\"mp4a.40.5\"\n64/playlist.m3u8?hlssid=x\n";
+        let vs = parse_master_playlist(text);
+        assert_eq!(vs.len(), 2);
+        assert_eq!(pick_variant(&vs).unwrap().bandwidth, 116400);
+    }
+
+    #[test]
+    fn media_playlist_sequences() {
+        let text = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:42\n#EXTINF:6.0,\na.ts\n#EXTINF:6.0,\nb.ts\n";
+        let pl = parse_media_playlist(text);
+        assert_eq!(pl.media_seq, 42);
+        assert_eq!(pl.segments, vec![(42, "a.ts".to_string()), (43, "b.ts".to_string())]);
+    }
+
+    #[test]
+    fn resolve_relative() {
         assert_eq!(
-            direct_mp3(xml).unwrap(),
-            format!("https://storage.mds.yandex.net/get-mp3/{sign}/1700000000/x/y")
+            resolve_url("https://h.example/11/playlist.m3u8", "112/playlist.m3u8?x=1"),
+            "https://h.example/11/112/playlist.m3u8?x=1"
         );
+        assert_eq!(resolve_url("https://h.example/a/b.m3u8", "/seg.ts"), "https://h.example/seg.ts");
     }
 
     #[test]
-    fn iso_format() {
-        let s = iso_now();
-        assert_eq!(s.len(), 24, "{s}");
-        assert!(s.ends_with('Z') && s.contains('T'), "{s}");
-    }
-
-    #[test]
-    fn session_event_shape() {
-        let started = session_event("radioStarted", None, None, None, "batch1", "desktop-radio-genre-rock-default");
-        assert_eq!(started["event"]["type"], "radioStarted");
-        assert_eq!(started["event"]["from"], "desktop-radio-genre-rock-default");
-        assert!(started.get("batchId").is_none(), "{started}");
-        let fin = session_event("trackFinished", Some("123:456"), Some(42.0), Some(200.0), "batch1", "desktop-radio-genre-rock-default");
-        assert_eq!(fin["event"]["trackId"], "123:456");
-        assert_eq!(fin["event"]["totalPlayedSeconds"], 42.0);
-        assert_eq!(fin["batchId"], "batch1");
-    }
-
-    #[test]
-    fn parse_batch_reads_session() {
-        let v = json!({
-            "radioSessionId": "sess1",
-            "batchId": "b1",
-            "sequence": [
-                {"type": "track", "track": {"id": 123, "title": "Song", "durationMs": 200000,
-                    "artists": [{"name": "A"}, {"name": "B"}], "albums": [{"id": 456}]}}
-            ]
-        });
-        let b = parse_batch(&v, "");
-        assert_eq!(b.session_id, "sess1");
-        assert_eq!(b.batch_id, "b1");
-        assert_eq!(b.tracks.len(), 1);
-        assert_eq!(b.tracks[0].full_id, "123:456");
-        assert_eq!(b.tracks[0].artists, "A / B");
-    }
-
-    #[test]
-    fn rotor_from_values() {
-        assert_eq!(rotor_from(WAVE_SEED), WAVE_FROM);
-        assert_eq!(rotor_from("genre:rock"), "desktop-radio-genre-rock-default");
+    fn sized_image_templates() {
+        assert_eq!(
+            sized_image("avatars.yandex.net/get-music-content/1/2/%%", "200x200"),
+            "https://avatars.yandex.net/get-music-content/1/2/200x200"
+        );
     }
 }
