@@ -575,6 +575,29 @@ impl MediaSource for SharedReader {
 
 // ---------- загрузчик HLS-потока ----------
 
+/// Один сегмент HLS -> байты ADTS для декодера.
+/// MPEG-TS сегменты (EMG и др.) идут через TsDemuxer; сырые .aac сегменты
+/// (ГПМ: Камеди Радио, Авторадио, Энерджи) начинаются с ID3v2-заголовка,
+/// который срезаем, дальше — чистый ADTS.
+fn segment_payload(bytes: &[u8], demuxer: &mut TsDemuxer) -> Vec<u8> {
+    if bytes.first() == Some(&0x47) {
+        return demuxer.feed(bytes);
+    }
+    let mut start = 0usize;
+    if bytes.len() >= 10 && &bytes[0..3] == b"ID3" {
+        let size = (((bytes[6] & 0x7F) as usize) << 21)
+            | (((bytes[7] & 0x7F) as usize) << 14)
+            | (((bytes[8] & 0x7F) as usize) << 7)
+            | ((bytes[9] & 0x7F) as usize);
+        start = 10 + size + if bytes[5] & 0x10 != 0 { 10 } else { 0 };
+    }
+    if start < bytes.len() {
+        bytes[start..].to_vec()
+    } else {
+        Vec::new()
+    }
+}
+
 fn http_text(client: &Client, url: &str) -> Res<String> {
     let resp = client.get(url).send().map_err(|e| format!("сеть: {e}"))?;
     if !resp.status().is_success() {
@@ -634,7 +657,7 @@ fn hls_worker(client: Client, master_url: String, shared: Arc<Shared>, stop: Arc
                 let seg_url = resolve_url(&media_url, uri);
                 match http_bytes(client, &seg_url) {
                     Ok(bytes) => {
-                        let adts = demuxer.feed(&bytes);
+                        let adts = segment_payload(&bytes, &mut demuxer);
                         if !adts.is_empty() {
                             shared.push(&adts);
                         }
@@ -2125,7 +2148,7 @@ impl App {
             .inner_margin(egui::Margin::same(16.0))
             .show(ui, |ui| {
                 ui.label(bold_text("Приложение", 17.0));
-                ui.label("YamRadio 0.3.1 — Яндекс Радио (radio.yandex.ru) на Rust/egui.");
+                ui.label("YamRadio 0.3.2 — Яндекс Радио (radio.yandex.ru) на Rust/egui.");
                 ui.label("Работает без входа в аккаунт и без подписки.");
                 ui.label("Сворачивание в трей: даблклик по иконке возвращает окно, выход — пункт «Выход» в меню трея.");
                 ui.label("Репозиторий: https://github.com/javidik/yandex-radio-rust");
@@ -2621,6 +2644,23 @@ mod tests_v3 {
         assert_eq!(back.volume, 0.42);
         assert_eq!(back.quality, "mid");
         assert_eq!(back.favorites, vec!["a-russia".to_string()]);
+    }
+
+    #[test]
+    fn segment_payload_strips_id3() {
+        let mut d = TsDemuxer::default();
+        // ID3v2: "ID3" + ver(2) + flags(0) + syncsafe size=5, затем 5 байт тега и ADTS-байты.
+        let mut seg = vec![b'I', b'D', b'3', 0x04, 0x00, 0x00, 0, 0, 0, 5];
+        seg.extend_from_slice(b"12345");
+        seg.extend_from_slice(&[0xFF, 0xF1, 0x50, 0x80]);
+        assert_eq!(segment_payload(&seg, &mut d), vec![0xFF, 0xF1, 0x50, 0x80]);
+    }
+
+    #[test]
+    fn segment_payload_raw_aac_passthrough() {
+        let mut d = TsDemuxer::default();
+        let raw = vec![0xFF, 0xF1, 0x50, 0x80, 1, 2, 3];
+        assert_eq!(segment_payload(&raw, &mut d), raw);
     }
 
     #[test]

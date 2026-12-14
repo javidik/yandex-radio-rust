@@ -49,7 +49,7 @@ yam-radio.exe --check                :: консольная проверка AP
 2. Поток станции: `GET /v1/stations/<station>/streams/<stream>/url` → `{"url": "https://…/playlist.m3u8"}`.
 3. HLS: мастер-плейлист → вариант AAC по выбранному качеству → медиа-плейлист,
    сегменты `.ts` по ~6 с, живой край по `EXT-X-MEDIA-SEQUENCE`;
-   собственный TS-демультиплексор → ADTS → symphonia (AAC) → rodio.
+   TS-демультиплексор (или сырой ADTS с ID3-заголовком у ГПМ-станций, например Камеди Радио) → symphonia (AAC) → rodio.
 4. `GET /v1/stations/<station>/streams/<stream>/recently-played` — текущий трек с обложкой.
 
 ## Сборка локально (необязательно)

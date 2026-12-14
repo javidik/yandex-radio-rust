@@ -1,6 +1,6 @@
 [package]
 name = "yam-radio"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 license = "MIT"
 description = "Yandex Radio (radio.yandex.ru) GUI player on Rust for Windows: live FM stations, no subscription, no sign-in"
