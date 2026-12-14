@@ -1597,10 +1597,15 @@ mod tests {
         let mut stream = Vec::new();
         stream.extend(pat_packet(0x1000));
         stream.extend(pmt_packet(0x1000, 0x101));
-        stream.extend(pes_packet(0x101, true, b"HELLO-", 15));
-        stream.extend(pes_packet(0x101, false, b"AAC-FRAME", 0));
+        // Первый TS-пакет PES заполнен данными целиком (175 байт после заголовка),
+        // остаток PES — в следующем пакете без PUSI.
+        let first = vec![b'A'; 175];
+        stream.extend(pes_packet(0x101, true, &first, 178));
+        stream.extend(pes_packet(0x101, false, b"END", 0));
         let out = d.feed(&stream);
-        assert_eq!(out, b"HELLO-AAC-FRAME".to_vec());
+        let mut expected = vec![b'A'; 175];
+        expected.extend_from_slice(b"END");
+        assert_eq!(out, expected);
     }
 
     #[test]
