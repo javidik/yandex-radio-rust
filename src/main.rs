@@ -24,6 +24,8 @@ use symphonia::core::formats::{FormatOptions, FormatReader};
 use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::default::codecs::AacDecoder;
 use symphonia::default::formats::AdtsReader;
+use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 const API_BASE: &str = "https://radio.api.music.yandex.ru/radio";
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36";
@@ -91,6 +93,7 @@ struct StationItem {
     slug: String,
     name: String,
     logo_url: String,
+    logo_big_url: String,
 }
 
 #[derive(Clone)]
@@ -124,6 +127,10 @@ fn api_get(client: &Client, path: &str) -> Res<Value> {
 
 fn parse_logo(v: &Value) -> String {
     sized_image(&str_of(v, "logo"), "200x200")
+}
+
+fn parse_logo_sized(v: &Value, size: &str) -> String {
+    sized_image(&str_of(v, "logo"), size)
 }
 
 fn fetch_regions(client: &Client) -> Res<Vec<(String, String)>> {
@@ -167,6 +174,10 @@ fn fetch_stations(client: &Client, region: &str) -> Res<Vec<StationItem>> {
                         slug,
                         name: str_of(s, "name"),
                         logo_url: s.get("cardInfo").map(parse_logo).unwrap_or_default(),
+                        logo_big_url: s
+                            .get("cardInfo")
+                            .map(|c| parse_logo_sized(c, "400x400"))
+                            .unwrap_or_default(),
                     })
                 })
                 .collect()
@@ -230,7 +241,7 @@ fn fetch_recently_played(client: &Client, station_slug: &str, stream_slug: &str)
     .ok()?;
     let first = v.get("tracks")?.as_array()?.first()?;
     let track = first.get("track")?;
-    let mut cover = sized_image(&str_of(track, "yandexCover"), "200x200");
+    let mut cover = sized_image(&str_of(track, "yandexCover"), "400x400");
     if cover.is_empty() {
         cover = str_of(track, "externalCover");
     }
@@ -661,7 +672,7 @@ impl HlsSource {
     fn refill(&mut self) -> bool {
         for _ in 0..16 {
             match self.reader.next_packet() {
-                Ok(Some(packet)) => match self.decoder.decode(&packet) {
+                Ok(packet) => match self.decoder.decode(&packet) {
                     Ok(decoded) => {
                         let mut sb = SampleBuffer::<i16>::new(decoded.capacity() as u64, *decoded.spec());
                         sb.copy_interleaved_ref(decoded);
@@ -670,7 +681,6 @@ impl HlsSource {
                     }
                     Err(_) => continue, // битый пакет — пропускаем
                 },
-                Ok(None) => return false,
                 Err(_) => return false,
             }
         }
@@ -701,6 +711,80 @@ impl rodio::Source for HlsSource {
     fn total_duration(&self) -> Option<Duration> {
         None
     }
+}
+
+// ---------- системный трей ----------
+
+struct TrayParts {
+    icon: TrayIcon,
+    play_item: MenuItem,
+    title_item: MenuItem,
+}
+
+/// Иконка трея 64x64 RGBA, рисуется кодом: тёмный скруглённый квадрат,
+/// оранжевый круг с белым треугольником play и три звуковые полоски.
+fn make_tray_icon_rgba() -> (Vec<u8>, u32, u32) {
+    let (w, h) = (64u32, 64u32);
+    let mut px = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+            let mut col = (0u8, 0u8, 0u8, 0u8);
+            let cx = (fx - 32.0).abs();
+            let cy = (fy - 32.0).abs();
+            let in_rrect = cx < 26.0 && cy < 26.0 && (cx < 20.0 || cy < 20.0 || (cx - 20.0).powi(2) + (cy - 20.0).powi(2) < 36.0);
+            if in_rrect {
+                col = (24, 24, 28, 255);
+            }
+            let dx = fx - 26.0;
+            let dy = fy - 32.0;
+            if dx * dx + dy * dy < 225.0 {
+                col = (250, 140, 30, 255);
+            }
+            if fx > 21.0 && fx < 33.0 && (fy - 32.0).abs() < (33.0 - fx) * 0.62 {
+                col = (255, 255, 255, 255);
+            }
+            for (bx, bh) in [(44.0f32, 10.0f32), (49.0, 16.0), (54.0, 22.0)] {
+                if fx > bx - 1.5 && fx < bx + 1.5 && (fy - 32.0).abs() < bh {
+                    col = (255, 255, 255, 255);
+                }
+            }
+            let i = ((y * w + x) * 4) as usize;
+            px[i] = col.0;
+            px[i + 1] = col.1;
+            px[i + 2] = col.2;
+            px[i + 3] = col.3;
+        }
+    }
+    (px, w, h)
+}
+
+fn create_tray() -> Option<TrayParts> {
+    let menu = Menu::new();
+    let title_item = MenuItem::new("Яндекс Радио", false, None);
+    let play_item = MenuItem::with_id("play", "Играть", true, None);
+    let stop_item = MenuItem::with_id("stop", "Стоп", true, None);
+    let show_item = MenuItem::with_id("show", "Показать окно", true, None);
+    let quit_item = MenuItem::with_id("quit", "Выход", true, None);
+    menu.append_items(&[
+        &title_item,
+        &PredefinedMenuItem::separator(),
+        &play_item,
+        &stop_item,
+        &show_item,
+        &PredefinedMenuItem::separator(),
+        &quit_item,
+    ])
+    .ok()?;
+    let (rgba, w, h) = make_tray_icon_rgba();
+    let icon = Icon::from_rgba(rgba, w, h).ok()?;
+    let tray = TrayIconBuilder::new()
+        .with_tooltip("Яндекс Радио")
+        .with_icon(icon)
+        .with_menu(Box::new(menu))
+        .build()
+        .ok()?;
+    Some(TrayParts { icon: tray, play_item, title_item })
 }
 
 // ---------- фоновые сообщения в GUI ----------
@@ -752,6 +836,10 @@ struct App {
     volume: f32,
     now: Option<TrackMeta>,
     textures: HashMap<String, egui::TextureHandle>,
+    logo_requested: std::collections::HashSet<String>,
+    tray: Option<TrayParts>,
+    quitting: bool,
+    tray_text: String,
     status: String,
     error: Option<String>,
     last_meta_poll: Instant,
@@ -797,6 +885,10 @@ impl App {
             volume: 0.8,
             now: None,
             textures: HashMap::new(),
+            logo_requested: std::collections::HashSet::new(),
+            tray: create_tray(),
+            quitting: false,
+            tray_text: String::new(),
             status: "Загрузка списка станций…".to_string(),
             error: None,
             last_meta_poll: Instant::now() - Duration::from_secs(60),
@@ -846,7 +938,9 @@ impl App {
         self.streams.clear();
         self.selected_stream = None;
         self.streams_for = self.stations[idx].slug.clone();
-        self.spawn_logo(format!("logo:{}", self.stations[idx].slug.clone()), self.stations[idx].logo_url.clone());
+        let slug0 = self.stations[idx].slug.clone();
+        self.spawn_logo(format!("logo:{slug0}"), self.stations[idx].logo_url.clone());
+        self.spawn_logo(format!("logobig:{slug0}"), self.stations[idx].logo_big_url.clone());
         let tx = self.tx.clone();
         let client = self.client.clone();
         let slug = self.stations[idx].slug.clone();
@@ -858,10 +952,11 @@ impl App {
         });
     }
 
-    fn spawn_logo(&self, key: String, url: String) {
-        if url.is_empty() || self.textures.contains_key(&key) {
+    fn spawn_logo(&mut self, key: String, url: String) {
+        if url.is_empty() || self.textures.contains_key(&key) || self.logo_requested.contains(&key) {
             return;
         }
+        self.logo_requested.insert(key.clone());
         let tx = self.tx.clone();
         let client = self.client.clone();
         std::thread::spawn(move || {
@@ -1065,7 +1160,8 @@ impl App {
                 if let Ok(img) = image::load_from_memory(&bytes) {
                     let rgba = img.to_rgba8();
                     let (w, h) = rgba.dimensions();
-                    let color = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.into_raw());
+                    let raw = rgba.into_raw();
+                    let color = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &raw);
                     let tex = ctx.load_texture(&key, color, egui::TextureOptions::default());
                     if self.textures.len() > 24 {
                         self.textures.clear();
@@ -1073,6 +1169,41 @@ impl App {
                     self.textures.insert(key, tex);
                 }
             }
+        }
+    }
+
+    fn update_tray_texts(&mut self) {
+        let Some(tray) = &self.tray else {
+            return;
+        };
+        let station_name = self
+            .selected_station
+            .and_then(|i| self.stations.get(i))
+            .map(|s| s.name.clone())
+            .unwrap_or_default();
+        let title_text = match &self.now {
+            Some(m) => format!("♪ {} – {}", m.artist, m.title),
+            None if station_name.is_empty() => "Яндекс Радио".to_string(),
+            None => station_name.clone(),
+        };
+        let tip = if station_name.is_empty() {
+            title_text.clone()
+        } else if let Some(m) = &self.now {
+            format!("{station_name} — {} – {}", m.artist, m.title)
+        } else {
+            station_name.clone()
+        };
+        let play_label = match self.state {
+            PlayState::Playing => "Пауза",
+            PlayState::Loading => "Подключение…",
+            _ => "Играть",
+        };
+        let cache_key = format!("{tip}\n{title_text}\n{play_label}");
+        if cache_key != self.tray_text {
+            self.tray_text = cache_key;
+            let _ = tray.icon.set_tooltip(Some(tip.as_str()));
+            tray.title_item.set_text(title_text.as_str());
+            tray.play_item.set_text(play_label);
         }
     }
 
@@ -1100,6 +1231,46 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         while let Ok(msg) = self.rx.try_recv() {
             self.handle_msg(ctx, msg);
+        }
+        // События трея: клик/даблклик показывает окно, меню управляет плеером.
+        if self.tray.is_some() {
+            if let Ok(ev) = TrayIconEvent::receiver().try_recv() {
+                match ev {
+                    TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    }
+                    | TrayIconEvent::DoubleClick { .. } => {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
+                    _ => {}
+                }
+            }
+            if let Ok(ev) = MenuEvent::receiver().try_recv() {
+                match ev.id.0.as_str() {
+                    "play" => self.toggle_pause(),
+                    "stop" => {
+                        self.stop_player();
+                        self.status = "Остановлено".to_string();
+                    }
+                    "show" => {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
+                    "quit" => {
+                        self.quitting = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Закрытие окна = спрятать в трей (музыка продолжает играть); выход — из меню трея.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
         self.poll_meta(false);
 
@@ -1165,9 +1336,17 @@ impl eframe::App for App {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 for i in filtered {
                     let sel = self.selected_station == Some(i);
-                    if ui.selectable_label(sel, self.stations[i].name.as_str()).clicked() {
-                        self.select_station(i);
+                    let key = format!("logo:{}", self.stations[i].slug);
+                    if !self.textures.contains_key(&key) {
+                        let url = self.stations[i].logo_url.clone();
+                        self.spawn_logo(key.clone(), url);
                     }
+                    ui.horizontal(|ui| {
+                        self.tex_image(ui, &key, 28.0);
+                        if ui.selectable_label(sel, self.stations[i].name.as_str()).clicked() {
+                            self.select_station(i);
+                        }
+                    });
                 }
             });
         });
@@ -1183,7 +1362,7 @@ impl eframe::App for App {
             };
             let station = self.stations[si].clone();
             ui.horizontal(|ui| {
-                self.tex_image(ui, &format!("logo:{}", station.slug), 120.0);
+                self.tex_image(ui, &format!("logobig:{}", station.slug), 120.0);
                 ui.vertical(|ui| {
                     ui.heading(station.name.as_str());
                     if self.streams.is_empty() {
@@ -1262,6 +1441,7 @@ impl eframe::App for App {
             }
         });
 
+        self.update_tray_texts();
         ctx.request_repaint_after(Duration::from_millis(300));
     }
 }
