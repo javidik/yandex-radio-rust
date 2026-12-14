@@ -1886,7 +1886,7 @@ impl App {
                     let vol_resp = ui.add(
                         egui::Slider::new(&mut self.settings.volume, 0.0..=1.0)
                             .text(format!("Громкость {}%", (self.settings.volume * 100.0).round() as u32))
-                            .width(180.0),
+                            ,
                     );
                     if vol_resp.changed() {
                         save_settings(&self.settings);
@@ -2026,7 +2026,7 @@ impl App {
                     let vol_resp = ui.add(
                         egui::Slider::new(&mut self.settings.volume, 0.0..=1.0)
                             .text(format!("Громкость {}%", (self.settings.volume * 100.0).round() as u32))
-                            .width(280.0),
+                            ,
                     );
                     if vol_resp.changed() {
                         save_settings(&self.settings);
@@ -2075,7 +2075,7 @@ impl App {
                 let vol_resp = ui.add(
                     egui::Slider::new(&mut self.settings.volume, 0.0..=1.0)
                         .text(format!("Громкость {}%", (self.settings.volume * 100.0).round() as u32))
-                        .width(260.0),
+                        ,
                 );
                 if vol_resp.changed() {
                     save_settings(&self.settings);
@@ -2368,7 +2368,7 @@ impl eframe::App for App {
                         let mut row_clicked = false;
                         egui::Frame::none()
                             .fill(row_fill)
-                            .inner_margin(egui::Margin::symmetric(8, 6))
+                            .inner_margin(egui::Margin::symmetric(8.0, 6.0))
                             .show(ui, |ui| {
                                 let resp = ui.horizontal(|ui| {
                                     let key = format!("logo:{}", entry.slug);
