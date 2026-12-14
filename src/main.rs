@@ -939,7 +939,7 @@ fn pct_encode(s: &str) -> String {
     out
 }
 
-fn pick_variant_quality(variants: &[Variant], quality: &str) -> Option<&Variant> {
+fn pick_variant_quality<'a>(variants: &'a [Variant], quality: &str) -> Option<&'a Variant> {
     match quality {
         "high" => variants
             .iter()
@@ -1815,9 +1815,9 @@ impl App {
         let slug = entry.slug.clone();
         let is_fav = self.favorites.contains(&slug);
         let theme = parse_hex_color(&entry.theme_color).unwrap_or(egui::Color32::from_rgb(250, 140, 30));
-        egui::Frame::new()
+        egui::Frame::none()
             .fill(darken(theme, 1, 6))
-            .inner_margin(egui::Margin::same(16))
+            .inner_margin(egui::Margin::same(16.0))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     self.tex_image(ui, &format!("logobig:{slug}"), 150.0);
@@ -1886,7 +1886,7 @@ impl App {
                     let vol_resp = ui.add(
                         egui::Slider::new(&mut self.settings.volume, 0.0..=1.0)
                             .text(format!("Громкость {}%", (self.settings.volume * 100.0).round() as u32))
-                            .custom_width(180.0),
+                            .width(180.0),
                     );
                     if vol_resp.changed() {
                         save_settings(&self.settings);
@@ -1952,7 +1952,7 @@ impl App {
         let bg = darken(theme, 1, 5);
         let bg_top = darken(theme, 1, 3);
         egui::TopBottomPanel::top("exp-top")
-            .frame(egui::Frame::new().fill(bg_top).inner_margin(egui::Margin::same(10)))
+            .frame(egui::Frame::none().fill(bg_top).inner_margin(egui::Margin::same(10.0)))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     if ui.button("← К списку станций").clicked() {
@@ -1964,7 +1964,7 @@ impl App {
                 });
             });
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(bg))
+            .frame(egui::Frame::none().fill(bg))
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(28.0);
@@ -2008,7 +2008,7 @@ impl App {
                         if ui.add(btn).clicked() && self.state != PlayState::Loading {
                             self.toggle_pause();
                         }
-                        if ui.button("■ Стоп").min_size(egui::vec2(100.0, 48.0)).clicked() {
+                        if ui.add(egui::Button::new("■ Стоп").min_size(egui::vec2(100.0, 48.0))).clicked() {
                             self.stop_player();
                             self.status = "Остановлено".to_string();
                         }
@@ -2018,7 +2018,7 @@ impl App {
                         } else {
                             egui::Color32::from_rgb(160, 168, 178)
                         };
-                        if ui.button(egui::RichText::new("♥").color(fav_col).size(24.0)).min_size(egui::vec2(56.0, 48.0)).clicked() {
+                        if ui.add(egui::Button::new(egui::RichText::new("♥").color(fav_col).size(24.0)).min_size(egui::vec2(56.0, 48.0))).clicked() {
                             self.toggle_favorite(&slug);
                         }
                     });
@@ -2026,7 +2026,7 @@ impl App {
                     let vol_resp = ui.add(
                         egui::Slider::new(&mut self.settings.volume, 0.0..=1.0)
                             .text(format!("Громкость {}%", (self.settings.volume * 100.0).round() as u32))
-                            .custom_width(280.0),
+                            .width(280.0),
                     );
                     if vol_resp.changed() {
                         save_settings(&self.settings);
@@ -2049,9 +2049,9 @@ impl App {
     fn settings_ui(&mut self, ui: &mut egui::Ui) {
         ui.label(bold_text("Настройки", 24.0));
         ui.add_space(10.0);
-        egui::Frame::new()
+        egui::Frame::none()
             .fill(egui::Color32::from_rgb(23, 28, 35))
-            .inner_margin(egui::Margin::same(16))
+            .inner_margin(egui::Margin::same(16.0))
             .show(ui, |ui| {
                 ui.label(bold_text("Воспроизведение", 17.0));
                 ui.label("Качество потока:");
@@ -2075,7 +2075,7 @@ impl App {
                 let vol_resp = ui.add(
                     egui::Slider::new(&mut self.settings.volume, 0.0..=1.0)
                         .text(format!("Громкость {}%", (self.settings.volume * 100.0).round() as u32))
-                        .custom_width(260.0),
+                        .width(260.0),
                 );
                 if vol_resp.changed() {
                     save_settings(&self.settings);
@@ -2088,9 +2088,9 @@ impl App {
                 }
             });
         ui.add_space(10.0);
-        egui::Frame::new()
+        egui::Frame::none()
             .fill(egui::Color32::from_rgb(23, 28, 35))
-            .inner_margin(egui::Margin::same(16))
+            .inner_margin(egui::Margin::same(16.0))
             .show(ui, |ui| {
                 ui.label(bold_text("Каталог станций", 17.0));
                 if self.catalog_loading {
@@ -2112,9 +2112,9 @@ impl App {
                 ui.label("Каталог хранится локально и обновляется не чаще раза в сутки автоматически.");
             });
         ui.add_space(10.0);
-        egui::Frame::new()
+        egui::Frame::none()
             .fill(egui::Color32::from_rgb(23, 28, 35))
-            .inner_margin(egui::Margin::same(16))
+            .inner_margin(egui::Margin::same(16.0))
             .show(ui, |ui| {
                 ui.label(bold_text("Приложение", 17.0));
                 ui.label("YamRadio 0.3.0 — Яндекс Радио (radio.yandex.ru) на Rust/egui.");
@@ -2221,9 +2221,9 @@ impl eframe::App for App {
         // Верхняя панель: бренд, вкладки, регион, развёрнутый вид.
         egui::TopBottomPanel::top("topbar").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                egui::Frame::new()
+                egui::Frame::none()
                     .fill(egui::Color32::from_rgb(250, 140, 30))
-                    .inner_margin(egui::Margin::same(7))
+                    .inner_margin(egui::Margin::same(7.0))
                     .show(ui, |ui| {
                         ui.label(egui::RichText::new("♪").color(egui::Color32::WHITE).strong());
                     });
@@ -2366,7 +2366,7 @@ impl eframe::App for App {
                         };
                         let mut fav_clicked = false;
                         let mut row_clicked = false;
-                        egui::Frame::new()
+                        egui::Frame::none()
                             .fill(row_fill)
                             .inner_margin(egui::Margin::symmetric(8, 6))
                             .show(ui, |ui| {
@@ -2439,9 +2439,9 @@ impl eframe::App for App {
                             ui.horizontal(|ui| {
                                 for entry in chunk {
                                     let slug = entry.slug.clone();
-                                    egui::Frame::new()
+                                    egui::Frame::none()
                                         .fill(egui::Color32::from_rgb(23, 28, 35))
-                                        .inner_margin(egui::Margin::same(10))
+                                        .inner_margin(egui::Margin::same(10.0))
                                         .show(ui, |ui| {
                                             ui.set_width(180.0);
                                             ui.vertical_centered(|ui| {
