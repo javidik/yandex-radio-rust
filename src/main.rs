@@ -1903,7 +1903,7 @@ impl App {
             } else {
                 egui::Stroke::NONE
             })
-            .corner_radius(egui::CornerRadius::same(14.0))
+            .rounding(egui::Rounding::same(14.0))
             .inner_margin(egui::Margin::same(8.0))
             .show(ui, |ui| {
                 ui.set_width(card_w - 16.0);
@@ -1911,7 +1911,7 @@ impl App {
                     ui.spacing_mut().item_spacing.y = 4.0;
                     let tile = egui::Frame::none()
                         .fill(theme)
-                        .corner_radius(egui::CornerRadius::same(12.0))
+                        .rounding(egui::Rounding::same(12.0))
                         .inner_margin(egui::Margin::same(0.0))
                         .show(ui, |ui| {
                             ui.allocate_ui_with_layout(
@@ -2042,7 +2042,7 @@ impl App {
                         parse_hex_color(&entry.theme_color).unwrap_or(egui::Color32::from_rgb(38, 38, 43));
                     let resp = egui::Frame::none()
                         .fill(theme)
-                        .corner_radius(egui::CornerRadius::same(10.0))
+                        .rounding(egui::Rounding::same(10.0))
                         .inner_margin(egui::Margin::same(0.0))
                         .show(ui, |ui| {
                             ui.allocate_ui_with_layout(
@@ -2150,7 +2150,7 @@ impl App {
             if self.playing_selected() && self.state == PlayState::Playing {
                 egui::Frame::none()
                     .fill(egui::Color32::from_rgb(220, 40, 40))
-                    .corner_radius(egui::CornerRadius::same(6.0))
+                    .rounding(egui::Rounding::same(6.0))
                     .inner_margin(egui::Margin::symmetric(8.0, 3.0))
                     .show(ui, |ui| {
                         ui.label(
@@ -2218,7 +2218,7 @@ impl App {
                     }
                     egui::Frame::none()
                         .fill(theme)
-                        .corner_radius(egui::CornerRadius::same(20.0))
+                        .rounding(egui::Rounding::same(20.0))
                         .inner_margin(egui::Margin::same(0.0))
                         .show(ui, |ui| {
                             ui.allocate_ui_with_layout(
@@ -2432,7 +2432,7 @@ impl App {
         ui.add_space(10.0);
         egui::Frame::none()
             .fill(egui::Color32::from_rgb(26, 26, 26))
-            .corner_radius(egui::CornerRadius::same(12.0))
+            .rounding(egui::Rounding::same(12.0))
             .inner_margin(egui::Margin::same(16.0))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -2474,7 +2474,7 @@ impl App {
         ui.add_space(10.0);
         egui::Frame::none()
             .fill(egui::Color32::from_rgb(26, 26, 26))
-            .corner_radius(egui::CornerRadius::same(12.0))
+            .rounding(egui::Rounding::same(12.0))
             .inner_margin(egui::Margin::same(16.0))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -2500,7 +2500,7 @@ impl App {
         ui.add_space(10.0);
         egui::Frame::none()
             .fill(egui::Color32::from_rgb(26, 26, 26))
-            .corner_radius(egui::CornerRadius::same(12.0))
+            .rounding(egui::Rounding::same(12.0))
             .inner_margin(egui::Margin::same(16.0))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -2532,7 +2532,7 @@ impl App {
 fn round_icon_button(ui: &mut egui::Ui, label: &str, size: f32, bg: egui::Color32, fg: egui::Color32) -> egui::Response {
     let resp = egui::Frame::none()
         .fill(bg)
-        .corner_radius(egui::CornerRadius::same(100.0))
+        .rounding(egui::Rounding::same(100.0))
         .inner_margin(egui::Margin::symmetric(size * 0.34, size * 0.24))
         .show(ui, |ui| {
             ui.label(egui::RichText::new(label).color(fg).size(size * 0.42).strong());
@@ -2571,7 +2571,7 @@ fn nav_row(ui: &mut egui::Ui, text: &str, active: bool) -> egui::Response {
     };
     egui::Frame::none()
         .fill(fill)
-        .corner_radius(egui::CornerRadius::same(8.0))
+        .rounding(egui::Rounding::same(8.0))
         .inner_margin(egui::Margin::symmetric(10.0, 0.0))
         .show(ui, |ui| {
             ui.allocate_ui_with_layout(
@@ -2682,7 +2682,7 @@ impl eframe::App for App {
                 ui.horizontal(|ui| {
                     egui::Frame::none()
                         .fill(egui::Color32::from_rgb(255, 233, 0))
-                        .corner_radius(egui::CornerRadius::same(8.0))
+                        .rounding(egui::Rounding::same(8.0))
                         .inner_margin(egui::Margin::symmetric(9.0, 5.0))
                         .show(ui, |ui| {
                             ui.label(
