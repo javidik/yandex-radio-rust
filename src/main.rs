@@ -2054,7 +2054,7 @@ impl App {
         };
         // Клик по карточке регистрируем ДО контента: кнопки внутри (♥) рисуются позже
         // и остаются сверху по хит-тесту egui.
-        let (card_rect, _) = ui.allocate_space(egui::vec2(card_w, card_w + 52.0));
+        let (_, card_rect) = ui.allocate_space(egui::vec2(card_w, card_w + 52.0));
         let card_click = ui.interact(card_rect, ui.id().with(&slug), egui::Sense::click());
         let mut tile_rect = egui::Rect::NOTHING;
         let mut fav_clicked = false;
