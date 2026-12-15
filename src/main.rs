@@ -829,6 +829,8 @@ fn create_tray() -> Option<TrayParts> {
         .with_tooltip("Яндекс Радио")
         .with_icon(icon)
         .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
+        .with_menu_on_right_click(true)
         .build()
         .ok()?;
     Some(TrayParts { icon: tray, play_item, title_item })
@@ -1182,6 +1184,65 @@ fn dedup_catalog(entries: Vec<CatalogEntry>) -> Vec<CatalogEntry> {
     out
 }
 
+#[derive(Clone)]
+struct BrandInfo {
+    station_slug: String,
+    name: String,
+    logo: String,
+    theme_color: String,
+    genres: Vec<String>,
+    listeners: i64,
+    variant_indices: Vec<usize>,
+}
+
+fn build_brands(catalog: &[CatalogEntry]) -> Vec<BrandInfo> {
+    let mut map: HashMap<String, BrandInfo> = HashMap::new();
+    for (i, e) in catalog.iter().enumerate() {
+        match map.get_mut(&e.station_slug) {
+            Some(b) => {
+                b.variant_indices.push(i);
+                if e.region_slug == DEFAULT_REGION && !e.logo.is_empty() {
+                    b.logo = e.logo.clone();
+                } else if b.logo.is_empty() {
+                    b.logo = e.logo.clone();
+                }
+                if b.theme_color.is_empty() && !e.theme_color.is_empty() {
+                    b.theme_color = e.theme_color.clone();
+                }
+                if e.listeners > b.listeners {
+                    b.listeners = e.listeners;
+                }
+                for g in &e.genres {
+                    if !b.genres.contains(g) {
+                        b.genres.push(g.clone());
+                    }
+                }
+            }
+            None => {
+                map.insert(
+                    e.station_slug.clone(),
+                    BrandInfo {
+                        station_slug: e.station_slug.clone(),
+                        name: if e.station_name.is_empty() {
+                            e.name.clone()
+                        } else {
+                            e.station_name.clone()
+                        },
+                        logo: e.logo.clone(),
+                        theme_color: e.theme_color.clone(),
+                        genres: e.genres.clone(),
+                        listeners: e.listeners,
+                        variant_indices: vec![i],
+                    },
+                );
+            }
+        }
+    }
+    let mut out: Vec<BrandInfo> = map.into_values().collect();
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out
+}
+
 fn parse_hex_color(s: &str) -> Option<egui::Color32> {
     let hex = s.trim().strip_prefix('#')?;
     if hex.len() != 6 {
@@ -1225,6 +1286,7 @@ enum Msg {
     Meta(Option<TrackMeta>),
     Bytes { key: String, bytes: Vec<u8> },
     Status(String),
+    UserRegion(String),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1249,6 +1311,11 @@ struct App {
     output: Option<(rodio::OutputStream, rodio::OutputStreamHandle)>,
     regions: Vec<(String, String)>,
     region_filter: String,
+    region_pref: String,
+    auto_region: Option<String>,
+    manual_region: bool,
+    variant_override: Option<String>,
+    tray_initialized: bool,
     regions_open: bool,
     region_search: String,
     genres_list: Vec<(String, String)>,
@@ -1260,6 +1327,7 @@ struct App {
     catalog_parts_done: usize,
     catalog_parts_total: usize,
     catalog_buffer: Vec<CatalogEntry>,
+    brands: Vec<BrandInfo>,
     cache_at: u64,
     search: String,
     selected: Option<String>,
@@ -1322,6 +1390,7 @@ impl App {
         let settings = load_settings();
         let favorites: HashSet<String> = settings.favorites.iter().cloned().collect();
         let (cache_at, catalog) = load_catalog_cache().unwrap_or((0, Vec::new()));
+        let brands = build_brands(&catalog);
         let mut app = Self {
             client,
             tx,
@@ -1329,11 +1398,17 @@ impl App {
             output,
             regions: Vec::new(),
             region_filter: "all".to_string(),
+            region_pref: DEFAULT_REGION.to_string(),
+            auto_region: None,
+            manual_region: false,
+            variant_override: None,
+            tray_initialized: false,
             regions_open: false,
             region_search: String::new(),
             genres_list: Vec::new(),
             genre_filter: String::new(),
             catalog,
+            brands,
             catalog_loading: false,
             catalog_regions_done: 0,
             catalog_regions_total: 0,
@@ -1357,7 +1432,7 @@ impl App {
             now: None,
             textures: HashMap::new(),
             logo_requested: HashSet::new(),
-            tray: create_tray(),
+            tray: None,
             quitting: false,
             tray_text: String::new(),
             status: "Загрузка каталога станций…".to_string(),
@@ -1384,7 +1459,7 @@ impl App {
             app.catalog.first().map(|e| e.slug.clone())
         };
         if let Some(slug) = restore {
-            app.select_entry(&slug, false);
+            app.select_variant(&slug, false);
         }
         let tx2 = app.tx.clone();
         let client2 = app.client.clone();
@@ -1395,6 +1470,15 @@ impl App {
         let client3 = app.client.clone();
         std::thread::spawn(move || {
             let _ = tx3.send(Msg::GenresIn(fetch_genres(&client3)));
+        });
+        let tx4 = app.tx.clone();
+        let client4 = app.client.clone();
+        std::thread::spawn(move || {
+            let slug = api_get(&client4, "/v1/user/region")
+                .ok()
+                .and_then(|v| v.pointer("/region/slug").and_then(|x| x.as_str()).map(String::from))
+                .unwrap_or_else(|| DEFAULT_REGION.to_string());
+            let _ = tx4.send(Msg::UserRegion(slug));
         });
         app
     }
@@ -1475,28 +1559,54 @@ impl App {
         });
     }
 
-    fn selected_entry(&self) -> Option<CatalogEntry> {
+    fn selected_brand(&self) -> Option<BrandInfo> {
         let slug = self.selected.as_ref()?;
-        self.catalog.iter().find(|e| &e.slug == slug).cloned()
+        self.brands.iter().find(|b| &b.station_slug == slug).cloned()
     }
 
-    fn select_entry(&mut self, slug: &str, play: bool) {
-        let Some(entry) = self.catalog.iter().find(|e| e.slug == slug).cloned() else {
+    fn brand_variant(&self, brand: &BrandInfo, pref: &str) -> Option<CatalogEntry> {
+        let variants: Vec<&CatalogEntry> = brand
+            .variant_indices
+            .iter()
+            .filter_map(|&i| self.catalog.get(i))
+            .collect();
+        variants
+            .iter()
+            .find(|e| e.region_slug == pref)
+            .cloned()
+            .or_else(|| variants.iter().find(|e| e.region_slug == DEFAULT_REGION).cloned())
+            .or_else(|| variants.first().cloned())
+            .cloned()
+    }
+
+    fn selected_entry(&self) -> Option<CatalogEntry> {
+        let brand = self.selected_brand()?;
+        if let Some(ov) = &self.variant_override {
+            if let Some(e) = self.catalog.iter().find(|e| &e.slug == ov) {
+                return Some(e.clone());
+            }
+        }
+        self.brand_variant(&brand, &self.region_pref.clone())
+    }
+
+    fn select_brand(&mut self, station_slug: &str, play: bool) {
+        let Some(brand) = self.brands.iter().find(|b| b.station_slug == station_slug).cloned() else {
             return;
         };
-        self.selected = Some(slug.to_string());
-        let big = entry.logo.replace("200x200", "400x400");
-        self.spawn_logo(format!("logobig:{slug}"), big);
-        if let Some(desc) = self.about_cache.get(&entry.station_slug) {
+        self.selected = Some(station_slug.to_string());
+        self.variant_override = None;
+        let big = brand.logo.replace("200x200", "400x400");
+        self.spawn_logo(format!("logobig:{station_slug}"), big);
+        if let Some(desc) = self.about_cache.get(station_slug) {
             self.detail_desc = desc.clone();
-            self.detail_station = entry.station_slug.clone();
+            self.detail_station = station_slug.to_string();
         } else {
             self.detail_desc.clear();
-            self.detail_station = entry.station_slug.clone();
+            self.detail_station = station_slug.to_string();
             let tx = self.tx.clone();
             let client = self.client.clone();
-            let station = entry.station_slug.clone();
-            let region = entry.region_slug.clone();
+            let station = station_slug.to_string();
+            let region = self.region_pref.clone();
             std::thread::spawn(move || {
                 let text = fetch_station_detail(&client, &station, &region)
                     .map(|(_, _, desc)| desc)
@@ -1509,35 +1619,70 @@ impl App {
         }
     }
 
-    fn toggle_favorite(&mut self, slug: &str) {
-        if self.favorites.contains(slug) {
-            self.favorites.remove(slug);
+    fn select_variant(&mut self, variant_slug: &str, play: bool) {
+        let Some(entry) = self.catalog.iter().find(|e| e.slug == variant_slug).cloned() else {
+            return;
+        };
+        let station = entry.station_slug.clone();
+        self.select_brand(&station, false);
+        self.variant_override = Some(variant_slug.to_string());
+        if play {
+            self.start_playback();
+        }
+    }
+
+    fn is_favorite_brand(&self, brand: &BrandInfo) -> bool {
+        if self.favorites.contains(&brand.station_slug) {
+            return true;
+        }
+        brand
+            .variant_indices
+            .iter()
+            .any(|&i| self.favorites.contains(&self.catalog[i].slug))
+    }
+
+    fn toggle_favorite_brand(&mut self, station_slug: &str) {
+        let Some(brand) = self.brands.iter().find(|b| b.station_slug == station_slug).cloned() else {
+            return;
+        };
+        if self.is_favorite_brand(&brand) {
+            self.favorites.remove(station_slug);
+            for &i in &brand.variant_indices {
+                let slug = self.catalog[i].slug.clone();
+                self.favorites.remove(&slug);
+            }
         } else {
-            self.favorites.insert(slug.to_string());
+            self.favorites.insert(station_slug.to_string());
         }
         self.settings.favorites = self.favorites.iter().cloned().collect();
         save_settings(&self.settings);
     }
 
-    fn filtered_indices(&self) -> Vec<usize> {
+    fn filtered_brands(&self) -> Vec<usize> {
         let needle = self.search.trim().to_lowercase();
-        self.catalog
+        self.brands
             .iter()
             .enumerate()
-            .filter(|(_, e)| {
-                if self.tab == Tab::Favorites && !self.favorites.contains(&e.slug) {
+            .filter(|(_, b)| {
+                if self.tab == Tab::Favorites && !self.is_favorite_brand(b) {
                     return false;
                 }
-                if self.region_filter != "all" && e.region_slug != self.region_filter {
+                if self.region_filter != "all"
+                    && !b.variant_indices.iter().any(|&i| {
+                        let e = &self.catalog[i];
+                        e.region_slug == self.region_filter || e.region_slug == DEFAULT_REGION
+                    })
+                {
                     return false;
                 }
-                if !self.genre_filter.is_empty() && !e.genres.iter().any(|g| g == &self.genre_filter) {
+                if !self.genre_filter.is_empty() && !b.genres.iter().any(|g| g == &self.genre_filter) {
                     return false;
                 }
                 if !needle.is_empty()
-                    && !(e.name.to_lowercase().contains(&needle)
-                        || e.station_name.to_lowercase().contains(&needle)
-                        || e.compact_name.to_lowercase().contains(&needle))
+                    && !(b.name.to_lowercase().contains(&needle)
+                        || b.variant_indices
+                            .iter()
+                            .any(|&i| self.catalog[i].compact_name.to_lowercase().contains(&needle)))
                 {
                     return false;
                 }
@@ -1632,12 +1777,15 @@ impl App {
     }
 
     fn toggle_pause(&mut self) {
-        if let Some(p) = &self.player {
-            let cur = p.stream.clone();
-            if self.selected.as_deref() != Some(cur.as_str()) {
-                self.start_playback();
-                return;
-            }
+        let wanted = self.selected_entry().map(|e| e.slug);
+        let playing_other = self
+            .player
+            .as_ref()
+            .map(|p| wanted.as_deref() != Some(p.stream.as_str()))
+            .unwrap_or(false);
+        if playing_other {
+            self.start_playback();
+            return;
         }
         match self.state {
             PlayState::Playing => {
@@ -1715,8 +1863,9 @@ impl App {
                     save_catalog_cache(&self.catalog);
                     self.catalog_loading = false;
                     self.status = format!("Станций в каталоге: {}", self.catalog.len());
+                    self.brands = build_brands(&self.catalog);
                     if let Some(sel) = &self.selected.clone() {
-                        if !self.catalog.iter().any(|e| &e.slug == sel) {
+                        if !self.brands.iter().any(|b| &b.station_slug == sel) {
                             self.selected = None;
                         }
                     }
@@ -1780,6 +1929,12 @@ impl App {
                         self.textures.clear();
                     }
                     self.textures.insert(key, tex);
+                }
+            }
+            Msg::UserRegion(slug) => {
+                self.auto_region = Some(slug.clone());
+                if !self.manual_region {
+                    self.region_pref = slug;
                 }
             }
             Msg::Status(s) => {
@@ -1857,18 +2012,14 @@ impl App {
     }
 
     fn play_neighbor(&mut self, dir: i32) {
-        let filtered = self.filtered_indices();
+        let filtered = self.filtered_brands();
         if filtered.is_empty() {
             return;
         }
-        let cur = self
-            .player
-            .as_ref()
-            .map(|p| p.stream.clone())
-            .or_else(|| self.selected.clone());
+        let cur = self.selected.clone();
         let pos = cur
             .as_ref()
-            .and_then(|s| filtered.iter().position(|&i| &self.catalog[i].slug == s))
+            .and_then(|s| filtered.iter().position(|&i| &self.brands[i].station_slug == s))
             .unwrap_or(0);
         let len = filtered.len() as i32;
         let next = if cur.is_some() {
@@ -1876,20 +2027,31 @@ impl App {
         } else {
             0
         };
-        let slug = self.catalog[filtered[next]].slug.clone();
-        self.select_entry(&slug, true);
+        let station = self.brands[filtered[next]].station_slug.clone();
+        self.select_brand(&station, true);
     }
 
-    fn station_card(&mut self, ui: &mut egui::Ui, entry: &CatalogEntry, card_w: f32) {
-        let slug = entry.slug.clone();
+    fn station_card(&mut self, ui: &mut egui::Ui, brand: &BrandInfo, card_w: f32) {
+        let slug = brand.station_slug.clone();
         let key = format!("logo:{slug}");
         if !self.textures.contains_key(&key) {
-            self.spawn_logo(key.clone(), entry.logo.clone());
+            self.spawn_logo(key.clone(), brand.logo.clone());
         }
         let is_sel = self.selected.as_deref() == Some(slug.as_str());
-        let is_playing = is_sel && self.playing_selected();
-        let theme = parse_hex_color(&entry.theme_color).unwrap_or(egui::Color32::from_rgb(38, 38, 43));
+        let is_playing = self.player.as_ref().map(|p| p.station == slug).unwrap_or(false);
+        let theme = parse_hex_color(&brand.theme_color).unwrap_or(egui::Color32::from_rgb(38, 38, 43));
         let tile_w = (card_w - 16.0).max(40.0);
+        let sub_entry = self.brand_variant(brand, &self.region_pref.clone());
+        let subtitle = match &sub_entry {
+            Some(e) => {
+                let mut s = e.compact_name.clone();
+                if !e.frequency.is_empty() {
+                    s.push_str(&format!(" • {} FM", e.frequency));
+                }
+                s
+            }
+            None => brand.name.clone(),
+        };
         let mut tile_rect = egui::Rect::NOTHING;
         let mut fav_clicked = false;
         let resp = egui::Frame::none()
@@ -1925,9 +2087,9 @@ impl App {
                     tile_rect = tile.response.rect;
                     ui.horizontal(|ui| {
                         ui.allocate_ui(egui::vec2((card_w - 52.0).max(30.0), 20.0), |ui| {
-                            ui.add(egui::Label::new(bold_text(&entry.name, 14.0)).truncate());
+                            ui.add(egui::Label::new(bold_text(&brand.name, 14.0)).truncate());
                         });
-                        let is_fav = self.favorites.contains(&slug);
+                        let is_fav = self.is_favorite_brand(brand);
                         let col = if is_fav {
                             egui::Color32::from_rgb(255, 233, 0)
                         } else {
@@ -1944,13 +2106,9 @@ impl App {
                             fav_clicked = true;
                         }
                     });
-                    let mut sub = entry.compact_name.clone();
-                    if !entry.frequency.is_empty() {
-                        sub.push_str(&format!(" • {} FM", entry.frequency));
-                    }
                     ui.add(
                         egui::Label::new(
-                            egui::RichText::new(sub).small().color(egui::Color32::from_rgb(150, 154, 162)),
+                            egui::RichText::new(subtitle).small().color(egui::Color32::from_rgb(150, 154, 162)),
                         )
                         .truncate(),
                     );
@@ -1975,10 +2133,11 @@ impl App {
             ];
             painter.add(egui::Shape::convex_polygon(pts, egui::Color32::BLACK, egui::Stroke::NONE));
         }
+        let card_click = ui.interact(resp.response.rect, ui.id().with(&slug), egui::Sense::click());
         if fav_clicked {
-            self.toggle_favorite(&slug);
-        } else if resp.response.clicked() {
-            self.select_entry(&slug, true);
+            self.toggle_favorite_brand(&slug);
+        } else if card_click.clicked() {
+            self.select_brand(&slug, true);
         }
     }
 
@@ -2012,7 +2171,7 @@ impl App {
                             if vi >= filtered.len() {
                                 break;
                             }
-                            let entry = self.catalog[filtered[vi]].clone();
+                            let entry = self.brands[filtered[vi]].clone();
                             self.station_card(ui, &entry, card_w);
                         }
                     });
@@ -2053,7 +2212,9 @@ impl App {
                                 },
                             );
                         });
-                    if resp.response.clicked() {
+                    let cover_click =
+                        ui.interact(resp.response.rect, ui.id().with("bottom-cover"), egui::Sense::click());
+                    if cover_click.clicked() {
                         self.expanded = true;
                     }
                     ui.vertical(|ui| {
@@ -2076,7 +2237,7 @@ impl App {
                             .truncate(),
                         );
                     });
-                    let is_fav = self.favorites.contains(&slug);
+                    let is_fav = self.selected_brand().map(|b| self.is_favorite_brand(&b)).unwrap_or(false);
                     let col = if is_fav {
                         egui::Color32::from_rgb(255, 233, 0)
                     } else {
@@ -2090,7 +2251,7 @@ impl App {
                         )
                         .clicked()
                     {
-                        self.toggle_favorite(&slug);
+                        self.toggle_favorite_brand(&entry.station_slug);
                     }
                 }
                 None => {
@@ -2270,7 +2431,7 @@ impl App {
                         ui.vertical(|ui| {
                             ui.set_width(84.0);
                             ui.vertical_centered(|ui| {
-                                let is_fav = self.favorites.contains(&slug);
+                                let is_fav = self.selected_brand().map(|b| self.is_favorite_brand(&b)).unwrap_or(false);
                                 let col = if is_fav {
                                     egui::Color32::from_rgb(255, 233, 0)
                                 } else {
@@ -2289,7 +2450,7 @@ impl App {
                                         .color(egui::Color32::from_rgb(200, 204, 212)),
                                 );
                                 if r.clicked() {
-                                    self.toggle_favorite(&slug);
+                                    self.toggle_favorite_brand(&entry.station_slug);
                                 }
                             });
                         });
@@ -2400,7 +2561,7 @@ impl App {
                                 }
                             }
                             if let Some(s) = clicked {
-                                self.select_entry(&s, true);
+                                self.select_variant(&s, true);
                             }
                         });
                     }
@@ -2505,7 +2666,7 @@ impl App {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(bold_text("Приложение", 17.0));
-                ui.label("YamRadio 0.4.0 — Яндекс Радио (radio.yandex.ru) на Rust/egui.");
+                ui.label("YamRadio 0.5.0 — Яндекс Радио (radio.yandex.ru) на Rust/egui.");
                 ui.label("Работает без входа в аккаунт и без подписки.");
                 ui.label("Сворачивание в трей: даблклик по иконке возвращает окно, выход — пункт «Выход» в меню трея.");
                 ui.label("Репозиторий: https://github.com/javidik/yandex-radio-rust");
@@ -2537,7 +2698,7 @@ fn round_icon_button(ui: &mut egui::Ui, label: &str, size: f32, bg: egui::Color3
         .show(ui, |ui| {
             ui.label(egui::RichText::new(label).color(fg).size(size * 0.42).strong());
         });
-    resp.response
+    ui.interact(resp.response.rect, ui.id().with(label), egui::Sense::click())
 }
 
 fn gradient_strip(ui: &mut egui::Ui) {
@@ -2569,7 +2730,7 @@ fn nav_row(ui: &mut egui::Ui, text: &str, active: bool) -> egui::Response {
     } else {
         egui::Color32::TRANSPARENT
     };
-    egui::Frame::none()
+    let resp = egui::Frame::none()
         .fill(fill)
         .rounding(egui::Rounding::same(8.0))
         .inner_margin(egui::Margin::symmetric(10.0, 0.0))
@@ -2589,8 +2750,9 @@ fn nav_row(ui: &mut egui::Ui, text: &str, active: bool) -> egui::Response {
                     }
                 },
             );
-        })
-        .response
+        });
+    // Frame::show даёт response только с hover-sense: клик добавляем через interact.
+    ui.interact(resp.response.rect, ui.id().with(text), egui::Sense::click())
 }
 
 impl eframe::App for App {
@@ -2603,11 +2765,20 @@ impl eframe::App for App {
             self.autostart_pending = false;
             let target = self.settings.last_stream.clone();
             if self.catalog.iter().any(|e| e.slug == target) {
-                self.select_entry(&target, true);
+                self.select_variant(&target, true);
             }
         }
 
         // События трея: клик/даблклик показывает окно, меню управляет плеером.
+        // Трей создаём лениво в первом update() — внутри уже работающего цикла сообщений.
+        if !self.tray_initialized {
+            self.tray = create_tray();
+            self.tray_initialized = true;
+            if let Some(t) = &self.tray {
+                let _ = t.icon.set_show_menu_on_right_click(true);
+                let _ = t.icon.set_show_menu_on_left_click(false);
+            }
+        }
         if self.tray.is_some() {
             if let Ok(ev) = TrayIconEvent::receiver().try_recv() {
                 match ev {
@@ -2623,7 +2794,7 @@ impl eframe::App for App {
                     _ => {}
                 }
             }
-            if let Ok(ev) = MenuEvent::receiver().try_recv() {
+            while let Ok(ev) = MenuEvent::receiver().try_recv() {
                 match ev.id.0.as_str() {
                     "play" => self.toggle_pause(),
                     "stop" => {
@@ -2700,11 +2871,18 @@ impl eframe::App for App {
                             .desired_width(380.0),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let rname = self.region_name_for(&self.region_filter.clone());
-                        let region_btn = if self.regions_open {
-                            format!("Регион: {rname} ▴")
+                        let rname = self.region_name_for(&self.region_pref.clone());
+                        let auto_tag = if !self.manual_region
+                            && self.auto_region.as_deref() == Some(self.region_pref.as_str())
+                        {
+                            " (авто)"
                         } else {
-                            format!("Регион: {rname} ▾")
+                            ""
+                        };
+                        let region_btn = if self.regions_open {
+                            format!("Регион: {rname}{auto_tag} ▴")
+                        } else {
+                            format!("Регион: {rname}{auto_tag} ▾")
                         };
                         if ui.button(region_btn).clicked() {
                             self.regions_open = !self.regions_open;
@@ -2772,7 +2950,13 @@ impl eframe::App for App {
                     });
                 });
             if let Some(slug) = chosen_region {
-                self.region_filter = slug;
+                if slug == "all" {
+                    self.region_filter = slug;
+                } else {
+                    self.region_filter = slug.clone();
+                    self.region_pref = slug;
+                    self.manual_region = true;
+                }
             }
         }
 
@@ -2809,11 +2993,10 @@ impl eframe::App for App {
                             continue;
                         };
                         let key = format!("logo:{}", entry.slug);
-                        let mut clicked = false;
-                        egui::Frame::none()
+                        let frame_resp = egui::Frame::none()
                             .inner_margin(egui::Margin::symmetric(6.0, 4.0))
                             .show(ui, |ui| {
-                                let resp = ui.horizontal(|ui| {
+                                ui.horizontal(|ui| {
                                     if !self.textures.contains_key(&key) {
                                         self.spawn_logo(key.clone(), entry.logo.clone());
                                     }
@@ -2827,11 +3010,15 @@ impl eframe::App for App {
                                         );
                                     });
                                 });
-                                clicked = resp.response.clicked();
                             });
-                        if clicked {
+                        let row_click = ui.interact(
+                            frame_resp.response.rect,
+                            ui.id().with(format!("recent-{}", entry.slug)),
+                            egui::Sense::click(),
+                        );
+                        if row_click.clicked() {
                             let s = entry.slug.clone();
-                            self.select_entry(&s, true);
+                            self.select_variant(&s, true);
                         }
                     }
                     ui.separator();
@@ -2870,6 +3057,10 @@ impl eframe::App for App {
                 ] {
                     if nav_row(ui, name, self.region_filter == slug).clicked() {
                         self.region_filter = slug.to_string();
+                        if slug != "all" {
+                            self.region_pref = slug.to_string();
+                            self.manual_region = true;
+                        }
                     }
                 }
                 if nav_row(ui, "Все города…", self.regions_open).clicked() {
@@ -2895,7 +3086,7 @@ impl eframe::App for App {
                     );
                 }
                 ui.label(
-                    egui::RichText::new("YamRadio 0.4.0")
+                    egui::RichText::new("YamRadio 0.5.0")
                         .small()
                         .color(egui::Color32::from_rgb(90, 94, 102)),
                 );
@@ -2927,17 +3118,17 @@ impl eframe::App for App {
                             ui.label(
                                 egui::RichText::new(format!(
                                     "{} станций",
-                                    self.favorites.len()
+                                    self.brands.iter().filter(|b| self.is_favorite_brand(b)).count()
                                 ))
                                 .color(egui::Color32::from_rgb(150, 154, 162)),
                             );
                         });
                         ui.add_space(8.0);
-                        let filtered = self.filtered_indices();
+                        let filtered = self.filtered_brands();
                         self.grid_ui(ui, &filtered);
                     }
                     Tab::Radio => {
-                        let filtered = self.filtered_indices();
+                        let filtered = self.filtered_brands();
                         ui.horizontal(|ui| {
                             let title = if !self.search.trim().is_empty() {
                                 "Результаты поиска".to_string()
