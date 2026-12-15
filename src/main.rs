@@ -1315,7 +1315,7 @@ struct App {
     auto_region: Option<String>,
     manual_region: bool,
     variant_override: Option<String>,
-    tray_initialized: bool,
+    tray_retry_at: Option<Instant>,
     regions_open: bool,
     region_search: String,
     genres_list: Vec<(String, String)>,
@@ -1402,7 +1402,7 @@ impl App {
             auto_region: None,
             manual_region: false,
             variant_override: None,
-            tray_initialized: false,
+            tray_retry_at: None,
             regions_open: false,
             region_search: String::new(),
             genres_list: Vec::new(),
@@ -2052,88 +2052,99 @@ impl App {
             }
             None => brand.name.clone(),
         };
+        // Клик по карточке регистрируем ДО контента: кнопки внутри (♥) рисуются позже
+        // и остаются сверху по хит-тесту egui.
+        let (card_rect, _) = ui.allocate_space(egui::vec2(card_w, card_w + 52.0));
+        let card_click = ui.interact(card_rect, ui.id().with(&slug), egui::Sense::click());
         let mut tile_rect = egui::Rect::NOTHING;
         let mut fav_clicked = false;
-        let resp = egui::Frame::none()
-            .fill(if is_sel {
-                egui::Color32::from_rgb(26, 26, 31)
-            } else {
-                egui::Color32::TRANSPARENT
-            })
-            .stroke(if is_sel {
-                egui::Stroke::new(1.5, egui::Color32::from_rgb(255, 233, 0))
-            } else {
-                egui::Stroke::NONE
-            })
-            .rounding(egui::Rounding::same(14.0))
-            .inner_margin(egui::Margin::same(8.0))
-            .show(ui, |ui| {
-                ui.set_width(card_w - 16.0);
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 4.0;
-                    let tile = egui::Frame::none()
-                        .fill(theme)
-                        .rounding(egui::Rounding::same(12.0))
-                        .inner_margin(egui::Margin::same(0.0))
-                        .show(ui, |ui| {
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(tile_w, tile_w),
-                                egui::Layout::centered_and_justified(egui::Direction::TopDown),
-                                |ui| {
-                                    self.tex_image(ui, &key, tile_w * 0.62);
-                                },
-                            );
+        ui.allocate_ui_at_rect(card_rect, |ui| {
+            egui::Frame::none()
+                .fill(if is_sel {
+                    egui::Color32::from_rgb(26, 26, 31)
+                } else {
+                    egui::Color32::TRANSPARENT
+                })
+                .stroke(if is_sel {
+                    egui::Stroke::new(1.5, egui::Color32::from_rgb(255, 233, 0))
+                } else {
+                    egui::Stroke::NONE
+                })
+                .rounding(egui::Rounding::same(14.0))
+                .inner_margin(egui::Margin::same(8.0))
+                .show(ui, |ui| {
+                    ui.set_width(card_w - 16.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        let tile = egui::Frame::none()
+                            .fill(theme)
+                            .rounding(egui::Rounding::same(12.0))
+                            .inner_margin(egui::Margin::same(0.0))
+                            .show(ui, |ui| {
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(tile_w, tile_w),
+                                    egui::Layout::centered_and_justified(egui::Direction::TopDown),
+                                    |ui| {
+                                        self.tex_image(ui, &key, tile_w * 0.62);
+                                    },
+                                );
+                            });
+                        tile_rect = tile.response.rect;
+                        ui.horizontal(|ui| {
+                            ui.allocate_ui(egui::vec2((card_w - 52.0).max(30.0), 20.0), |ui| {
+                                ui.add(egui::Label::new(bold_text(&brand.name, 14.0)).truncate());
+                            });
+                            let is_fav = self.is_favorite_brand(brand);
+                            let col = if is_fav {
+                                egui::Color32::from_rgb(255, 233, 0)
+                            } else {
+                                egui::Color32::from_rgb(120, 124, 132)
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(egui::RichText::new("♥").color(col).size(16.0))
+                                        .fill(egui::Color32::TRANSPARENT)
+                                        .stroke(egui::Stroke::NONE),
+                                )
+                                .clicked()
+                            {
+                                fav_clicked = true;
+                            }
                         });
-                    tile_rect = tile.response.rect;
-                    ui.horizontal(|ui| {
-                        ui.allocate_ui(egui::vec2((card_w - 52.0).max(30.0), 20.0), |ui| {
-                            ui.add(egui::Label::new(bold_text(&brand.name, 14.0)).truncate());
-                        });
-                        let is_fav = self.is_favorite_brand(brand);
-                        let col = if is_fav {
-                            egui::Color32::from_rgb(255, 233, 0)
-                        } else {
-                            egui::Color32::from_rgb(120, 124, 132)
-                        };
-                        if ui
-                            .add(
-                                egui::Button::new(egui::RichText::new("♥").color(col).size(16.0))
-                                    .fill(egui::Color32::TRANSPARENT)
-                                    .stroke(egui::Stroke::NONE),
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(subtitle)
+                                    .small()
+                                    .color(egui::Color32::from_rgb(150, 154, 162)),
                             )
-                            .clicked()
-                        {
-                            fav_clicked = true;
-                        }
+                            .truncate(),
+                        );
                     });
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(subtitle).small().color(egui::Color32::from_rgb(150, 154, 162)),
-                        )
-                        .truncate(),
-                    );
                 });
-            });
-        if is_playing {
-            let painter = ui.painter_at(tile_rect);
-            painter.circle_filled(
-                egui::pos2(tile_rect.min.x + 14.0, tile_rect.min.y + 14.0),
-                5.0,
-                egui::Color32::from_rgb(255, 60, 60),
-            );
-        }
-        if resp.response.hovered() && !is_playing {
-            let painter = ui.painter_at(tile_rect);
-            let center = egui::pos2(tile_rect.max.x - 26.0, tile_rect.max.y - 26.0);
-            painter.circle_filled(center, 20.0, egui::Color32::WHITE);
-            let pts = vec![
-                center + egui::vec2(-6.0, -7.0),
-                center + egui::vec2(-6.0, 7.0),
-                center + egui::vec2(8.0, 0.0),
-            ];
-            painter.add(egui::Shape::convex_polygon(pts, egui::Color32::BLACK, egui::Stroke::NONE));
-        }
-        let card_click = ui.interact(resp.response.rect, ui.id().with(&slug), egui::Sense::click());
+            if is_playing {
+                let painter = ui.painter_at(tile_rect);
+                painter.circle_filled(
+                    egui::pos2(tile_rect.min.x + 14.0, tile_rect.min.y + 14.0),
+                    5.0,
+                    egui::Color32::from_rgb(255, 60, 60),
+                );
+            }
+            if card_click.hovered() && !is_playing {
+                let painter = ui.painter_at(tile_rect);
+                let center = egui::pos2(tile_rect.max.x - 26.0, tile_rect.max.y - 26.0);
+                painter.circle_filled(center, 20.0, egui::Color32::WHITE);
+                let pts = vec![
+                    center + egui::vec2(-6.0, -7.0),
+                    center + egui::vec2(-6.0, 7.0),
+                    center + egui::vec2(8.0, 0.0),
+                ];
+                painter.add(egui::Shape::convex_polygon(
+                    pts,
+                    egui::Color32::BLACK,
+                    egui::Stroke::NONE,
+                ));
+            }
+        });
         if fav_clicked {
             self.toggle_favorite_brand(&slug);
         } else if card_click.clicked() {
@@ -2666,7 +2677,7 @@ impl App {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(bold_text("Приложение", 17.0));
-                ui.label("YamRadio 0.5.0 — Яндекс Радио (radio.yandex.ru) на Rust/egui.");
+                ui.label("YamRadio 0.5.1 — Яндекс Радио (radio.yandex.ru) на Rust/egui.");
                 ui.label("Работает без входа в аккаунт и без подписки.");
                 ui.label("Сворачивание в трей: даблклик по иконке возвращает окно, выход — пункт «Выход» в меню трея.");
                 ui.label("Репозиторий: https://github.com/javidik/yandex-radio-rust");
@@ -2771,9 +2782,14 @@ impl eframe::App for App {
 
         // События трея: клик/даблклик показывает окно, меню управляет плеером.
         // Трей создаём лениво в первом update() — внутри уже работающего цикла сообщений.
-        if !self.tray_initialized {
+        if self.tray.is_none()
+            && self
+                .tray_retry_at
+                .map(|t| t.elapsed() > Duration::from_secs(5))
+                .unwrap_or(true)
+        {
             self.tray = create_tray();
-            self.tray_initialized = true;
+            self.tray_retry_at = Some(Instant::now());
             if let Some(t) = &self.tray {
                 let _ = t.icon.set_show_menu_on_right_click(true);
                 let _ = t.icon.set_show_menu_on_left_click(false);
@@ -3086,7 +3102,7 @@ impl eframe::App for App {
                     );
                 }
                 ui.label(
-                    egui::RichText::new("YamRadio 0.5.0")
+                    egui::RichText::new("YamRadio 0.5.1")
                         .small()
                         .color(egui::Color32::from_rgb(90, 94, 102)),
                 );
